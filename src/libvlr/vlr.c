@@ -688,6 +688,10 @@ static void dedup_vsub(struct vlr_subscr *exists, struct vlr_subscr *vsub)
 	     exists->imsi, osmo_use_count_to_str_c(OTC_SELECT, &exists->use_count),
 	     osmo_use_count_to_str_c(OTC_SELECT, &vsub->use_count));
 
+	/* Hold a ref so paging join / cancel / inval cannot free exists under us: when Paging is its only
+	 * use, paging_request_join_vsub() drops the last one. */
+	vlr_subscr_get(exists, "dedup");
+
 	/* Take over some state from the previous vsub */
 	paging_request_join_vsub(vsub, exists);
 	if (!vsub->msisdn[0])
@@ -710,9 +714,6 @@ static void dedup_vsub(struct vlr_subscr *exists, struct vlr_subscr *vsub)
 			 "There is an existing VLR entry for this same subscriber with an active connection."
 			 " That should not be possible. Detaching old subscriber entry %s.\n",
 			 exists->imsi);
-
-	/* Hold a ref so cancel/inval cannot free exists under us. */
-	vlr_subscr_get(exists, "dedup");
 
 	if (vlr->ops.subscr_inval)
 		vlr->ops.subscr_inval(exists->msc_conn_ref, exists, VLR_INVAL_REASON_DUPLICATE_SUBSCR);
