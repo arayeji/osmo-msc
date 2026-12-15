@@ -228,6 +228,21 @@ static void evaluate_acceptance_outcome(struct osmo_fsm_inst *fi, bool conn_acce
 			vlr_sgs_paging_resp_from_a_iu(vsub, &msc_a->via_cell.lai);
 	}
 
+	/* CSFB MT into a different LA: the UE does a LU with CSMT instead of a
+	 * Paging Response (24.008 4.4.1, 23.272 7.5). Deliver the paged call
+	 * on this connection. */
+	if (conn_accepted && vsub && msc_a->complete_layer3_type == COMPLETE_LAYER3_LU
+	    && msc_a->lu_csmt) {
+		if (vsub->cs.is_paging && !llist_empty(&vsub->cs.requests)) {
+			LOG_MSC_A(msc_a, LOGL_NOTICE, "LU with CSMT accepted: continuing paged MT call\n");
+			msc_a_get(msc_a, MSC_A_USE_PAGING_RESPONSE);
+			paging_response(msc_a);
+			vsub = msc_a_vsub(msc_a);
+		} else
+			LOG_MSC_A(msc_a, LOGL_NOTICE, "LU with CSMT accepted, but no MT call is pending"
+				  " (paging already expired or caller gone)\n");
+	}
+
 	if (conn_accepted && vsub)
 		osmo_signal_dispatch(SS_SUBSCR, S_SUBSCR_ATTACHED, vsub);
 

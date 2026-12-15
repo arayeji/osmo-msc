@@ -294,6 +294,9 @@ struct vlr_instance {
 	/* Fail in-flight LUs after IWF/HLR GSUP drop, a few per tick. */
 	struct osmo_timer_list gsup_fail_timer;
 	bool gsup_link_up;
+	/* Set by the MSC right before vlr_loc_update() when the LU request
+	 * carries CSMT (24.008 10.5.3.14); consumed by _vlr_loc_update(). */
+	bool lu_csmt_hint;
 	struct {
 		bool retrieve_imeisv_early;
 		bool retrieve_imeisv_ciphered;

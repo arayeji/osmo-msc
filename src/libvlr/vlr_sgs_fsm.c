@@ -75,6 +75,24 @@ static void to_null(struct osmo_fsm_inst *fi)
 	vlr_subscr_put(vsub, __func__);
 }
 
+/* LU via A/Iu with CSMT (CSFB MT, 23.272 7.5 / 29.118 5.1): the SGs
+ * association still goes to SGs-NULL, but the MT call that we paged for
+ * must survive. The UE answers it on this A/Iu connection, the MSC treats
+ * the accepted LU as the paging response. Only Ts5 (SGs page) is stopped;
+ * the CS paging request and its response timer stay. */
+static void to_null_keep_cs_paging(struct osmo_fsm_inst *fi)
+{
+	struct vlr_subscr *vsub = fi->priv;
+	osmo_fsm_inst_state_chg(fi, SGS_UE_ST_NULL, 0, 0);
+	vsub->conf_by_radio_contact_ind = false;
+	vsub->tmsi_new = GSM_RESERVED_TMSI;
+	vlr_subscr_rehash_tmsi(vsub);
+	vlr_subscr_set_last_used_eutran_plmn_id(vsub, NULL);
+	vlr_subscr_get(vsub, __func__);
+	vlr_sgs_pag_stop(vsub);
+	vlr_subscr_put(vsub, __func__);
+}
+
 /* Initiate location update and change to SGS_UE_ST_LA_UPD_PRES state */
 static void perform_lu(struct osmo_fsm_inst *fi)
 {
@@ -314,7 +332,12 @@ static void sgs_ue_fsm_allstate(struct osmo_fsm_inst *fi, uint32_t event, void *
 		break;
 	case SGS_UE_E_VLR_FAILURE:
 	case SGS_UE_E_RX_LU_FROM_A_IU_GS:
-		to_null(fi);
+		if (data && vsub->cs.is_paging) {
+			LOGPFSML(fi, LOGL_NOTICE, "LU via A/Iu with CSMT while paging:"
+				 " SGs-NULL, MT call kept for this connection\n");
+			to_null_keep_cs_paging(fi);
+		} else
+			to_null(fi);
 		break;
 	default:
 		OSMO_ASSERT(0);

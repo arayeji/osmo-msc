@@ -774,6 +774,8 @@ struct lu_fsm_priv {
 	bool is_r99;
 	bool is_utran;
 	bool assign_tmsi;
+	/* LU request carried CSMT: an MT CS call follows (CSFB) */
+	bool csmt;
 
 	/*! count times timer T timed out */
 	int N;
@@ -1192,7 +1194,12 @@ static void lu_fsm_idle(struct osmo_fsm_inst *fi, uint32_t event,
 	/* At this point we know for which subscriber the location update is,
 	 * we now must inform SGs-UE FSM that we received a location update
 	 * via A, IU or Gs interface. */
-	osmo_fsm_inst_dispatch(lfp->vsub->sgs_fsm, SGS_UE_E_RX_LU_FROM_A_IU_GS, NULL);
+	{
+		/* data != NULL: CSMT LU, keep the pending MT paging alive */
+		static bool csmt_true = true;
+		osmo_fsm_inst_dispatch(lfp->vsub->sgs_fsm, SGS_UE_E_RX_LU_FROM_A_IU_GS,
+				       lfp->csmt ? &csmt_true : NULL);
+	}
 
 	/* See 3GPP TS 23.012, procedure Retrieve_IMEISV_If_Required */
 	if ((!vlr->cfg.retrieve_imeisv_early)
@@ -1693,6 +1700,8 @@ _vlr_loc_update(struct osmo_fsm_inst *parent,
 	lfp->is_r99 = is_r99;
 	lfp->is_utran = is_utran;
 	lfp->assign_tmsi = assign_tmsi;
+	lfp->csmt = vlr->lu_csmt_hint;
+	vlr->lu_csmt_hint = false;
 	if (imsi) {
 		OSMO_STRLCPY_ARRAY(lfp->imsi, imsi);
 		lfp->lu_by_tmsi = false;

@@ -92,6 +92,8 @@ struct msc_a {
 	/* struct msc_role_common must remain at start */
 	struct msc_role_common c;
 	enum complete_layer3_type complete_layer3_type;
+	/* LU request carried CSMT: deliver the pending MT call after LU accept */
+	bool lu_csmt;
 	struct osmo_cell_global_id via_cell;
 
 	/* Temporary storage for Classmark Information for times when a connection has no VLR subscriber

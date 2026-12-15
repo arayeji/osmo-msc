@@ -61,6 +61,8 @@
 #include <osmocom/msc/msc_roles.h>
 #include <osmocom/msc/call_leg.h>
 #include <osmocom/msc/paging.h>
+#include <osmocom/msc/ran_infra.h>
+#include <osmocom/core/tdef.h>
 #include <osmocom/msc/msc_cdr.h>
 
 #include <assert.h>
@@ -425,7 +427,30 @@ static int mm_rx_loc_upd_req(struct msc_a *msc_a, struct msgb *msg)
 	}
 
 	/* TODO: 10.5.1.6 MS Classmark for UMTS / Classmark 2 */
-	/* TODO: 10.5.3.14 Additional update parameters (CS fallback calls) */
+	/* 10.5.3.14 Additional update parameters (CS fallback calls):
+	 * walk the optional IEs after the Mobile Identity. */
+	{
+		const uint8_t *p = lu->mi + lu->mi_len;
+		const uint8_t *end = msg->tail;
+		while (p < end) {
+			uint8_t iei = *p;
+			if (iei == 0x33) {		/* MS Classmark for UMTS, TLV */
+				if (p + 2 > end)
+					break;
+				p += 2 + p[1];
+			} else if ((iei & 0xf0) == 0xc0) {	/* Additional update parameters, TV1 */
+				if (iei & 0x01)	/* CSMT */
+					msc_a->lu_csmt = true;
+				p++;
+			} else if ((iei & 0xf0) == 0xd0 || (iei & 0xf0) == 0xe0) {	/* other TV1 */
+				p++;
+			} else
+				break;
+		}
+		if (msc_a->lu_csmt)
+			LOG_MSC_A_CAT(msc_a, DMM, LOGL_NOTICE, "LOCATION UPDATING REQUEST with CSMT (CSFB MT): MI=%s\n",
+				      osmo_mobile_identity_to_str_c(OTC_SELECT, &mi));
+	}
 	/* TODO: 10.5.7.8 Device properties */
 	/* TODO: 10.5.1.15 MS network feature support */
 
@@ -452,6 +477,7 @@ static int mm_rx_loc_upd_req(struct msc_a *msc_a, struct msgb *msg)
 	msc_a_get(msc_a, MSC_A_USE_LOCATION_UPDATING);
 
 	is_utran = (msc_a->c.ran->type == OSMO_RAT_UTRAN_IU);
+	net->vlr->lu_csmt_hint = msc_a->lu_csmt;
 	lu_fsm = vlr_loc_update(msc_a->c.fi,
 				MSC_A_EV_AUTHENTICATED, MSC_A_EV_CN_CLOSE, NULL,
 				net->vlr, msc_a, vlr_lu_type, tmsi, imsi,
@@ -463,6 +489,7 @@ static int mm_rx_loc_upd_req(struct msc_a *msc_a, struct msgb *msg)
 				osmo_gsm48_classmark1_is_r99(&lu->classmark1),
 				is_utran,
 				net->vlr->cfg.assign_tmsi);
+	net->vlr->lu_csmt_hint = false;
 	if (!lu_fsm) {
 		LOG_MSC_A(msc_a, LOGL_ERROR, "Can't start LU FSM\n");
 		msc_a_put(msc_a, MSC_A_USE_LOCATION_UPDATING);
@@ -489,6 +516,15 @@ static int mm_rx_loc_upd_req(struct msc_a *msc_a, struct msgb *msg)
 
 	vsub->classmark.classmark1 = lu->classmark1;
 	vsub->classmark.classmark1_set = true;
+
+	/* CSMT LU for a subscriber we are paging: the paging response timer
+	 * was armed for the SGs page; give the LU (auth, security mode) a full
+	 * T-4 of this RAN to complete before the MT call is given up. */
+	if (msc_a->lu_csmt && vsub->cs.is_paging && osmo_timer_pending(&vsub->cs.paging_response_timer)) {
+		int t = osmo_tdef_get(msc_ran_infra[msc_a->c.ran->type].tdefs, -4, OSMO_TDEF_S, 10);
+		osmo_timer_schedule(&vsub->cs.paging_response_timer, t, 0);
+		LOG_MSC_A_CAT(msc_a, DMM, LOGL_NOTICE, "CSMT LU while paging: paging response timer restarted (%d s)\n", t);
+	}
 	msc_a_put(msc_a, __func__);
 	return 0;
 }
