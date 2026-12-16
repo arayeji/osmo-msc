@@ -22,6 +22,7 @@
  */
 
 #include "msc_vlr_tests.h"
+#include <osmocom/vlr/vlr_sgs.h>
 
 static void test_no_authen()
 {
@@ -963,7 +964,167 @@ static void test_no_authen_subscr_expire()
 	comment_end();
 }
 
+/* TS 23.012 4.1.2.1: a Normal/Periodic LU of a subscriber the HLR has already
+ * confirmed, within this VLR, completes locally without UpdateLocation; X3213 = 0
+ * restores the old always-update behaviour. Any GSUP tx not expected aborts. */
+static void test_no_authen_local_lu()
+{
+	rx_from_ran = OSMO_RAT_GERAN_A;
+
+	comment_start();
+
+	btw("IMSI attach LU: GSUP LU request to HLR");
+	lu_result_sent = RES_NONE;
+	gsup_expect_tx("04010809710000004026f0" CN_DOMAIN VLR_TO_HLR);
+	ms_sends_msg("050802008168000130089910070000006402");
+	OSMO_ASSERT(gsup_tx_confirmed);
+	gsup_rx("10010809710000004026f00804036470f1" HLR_TO_VLR,
+		"12010809710000004026f0" VLR_TO_HLR);
+	expect_bssap_clear();
+	gsup_rx("06010809710000004026f0" HLR_TO_VLR, NULL);
+	VERBOSE_ASSERT(lu_result_sent, == RES_ACCEPT, "%d");
+	ran_sends_clear_complete();
+	EXPECT_CONN_COUNT(0);
+
+	btw("Periodic LU of the confirmed subscriber: accepted locally, no GSUP to HLR");
+	lu_result_sent = RES_NONE;
+	expect_bssap_clear();
+	ms_sends_msg("050801008168000130089910070000006402");
+	VERBOSE_ASSERT(lu_result_sent, == RES_ACCEPT, "%d");
+	VERBOSE_ASSERT(bssap_clear_sent, == true, "%d");
+	ran_sends_clear_complete();
+	EXPECT_CONN_COUNT(0);
+
+	btw("Normal LU of the confirmed subscriber: accepted locally, no GSUP to HLR");
+	lu_result_sent = RES_NONE;
+	expect_bssap_clear();
+	ms_sends_msg("050800008168000130089910070000006402");
+	VERBOSE_ASSERT(lu_result_sent, == RES_ACCEPT, "%d");
+	ran_sends_clear_complete();
+	EXPECT_CONN_COUNT(0);
+
+	btw("X3213 = 0: Periodic LU goes to the HLR again");
+	OSMO_ASSERT(osmo_tdef_set(vlr_tdefs, -3213, 0, OSMO_TDEF_M) == 0);
+	lu_result_sent = RES_NONE;
+	gsup_expect_tx("04010809710000004026f0" CN_DOMAIN VLR_TO_HLR);
+	ms_sends_msg("050801008168000130089910070000006402");
+	OSMO_ASSERT(gsup_tx_confirmed);
+	VERBOSE_ASSERT(lu_result_sent, == RES_NONE, "%d");
+	expect_bssap_clear();
+	gsup_rx("06010809710000004026f0" HLR_TO_VLR, NULL);
+	VERBOSE_ASSERT(lu_result_sent, == RES_ACCEPT, "%d");
+	ran_sends_clear_complete();
+	EXPECT_CONN_COUNT(0);
+	OSMO_ASSERT(osmo_tdef_set(vlr_tdefs, -3213, 240, OSMO_TDEF_M) == 0);
+
+	btw("IMSI attach of the confirmed subscriber still goes to the HLR");
+	lu_result_sent = RES_NONE;
+	gsup_expect_tx("04010809710000004026f0" CN_DOMAIN VLR_TO_HLR);
+	ms_sends_msg("050802008168000130089910070000006402");
+	OSMO_ASSERT(gsup_tx_confirmed);
+	expect_bssap_clear();
+	gsup_rx("06010809710000004026f0" HLR_TO_VLR, NULL);
+	VERBOSE_ASSERT(lu_result_sent, == RES_ACCEPT, "%d");
+	ran_sends_clear_complete();
+	EXPECT_CONN_COUNT(0);
+
+	clear_vlr();
+	comment_end();
+}
+
+static int sgs_resp_accepted;
+static int sgs_resp_rejected;
+static uint16_t sgs_resp_lac;
+
+static void t_sgs_resp_cb(struct sgs_lu_response *r)
+{
+	if (r->accepted) {
+		sgs_resp_accepted++;
+		sgs_resp_lac = r->vsub->sgs.lai.lac;
+		fprintf(stderr, "- SGs LU accept, LAC %u\n", sgs_resp_lac);
+		vlr_sgs_loc_update_acc_sent(r->vsub);
+	} else {
+		sgs_resp_rejected++;
+		fprintf(stderr, "- SGs LU reject\n");
+		vlr_sgs_loc_update_rej_sent(r->vsub);
+	}
+}
+
+static int t_sgs_paging_cb(struct vlr_subscr *vsub, enum sgsap_service_ind serv_ind)
+{
+	return 0;
+}
+
+static void t_sgs_mminfo_cb(struct vlr_subscr *vsub)
+{
+}
+
+/* SGs LU (29.118): the MME refreshes on every periodic TAU. A Normal SGs LU of
+ * an associated, HLR-confirmed subscriber is accepted without UpdateLocation and
+ * the accept carries the new LAI; IMSI attach and X3213 = 0 still go to the HLR. */
+static void test_no_authen_sgs_local_lu()
+{
+	struct vlr_sgs_cfg cfg = {};
+	struct osmo_location_area_id lai = {
+		.plmn = { .mcc = 901, .mnc = 70 },
+		.lac = 23,
+	};
+	const char *imsi = "901700000004620";
+
+	comment_start();
+
+	btw("SGs IMSI attach: GSUP UL to the HLR, accept after the UL result");
+	sgs_resp_accepted = sgs_resp_rejected = 0;
+	gsup_expect_tx("04010809710000004026f0" CN_DOMAIN VLR_TO_HLR);
+	OSMO_ASSERT(vlr_sgs_loc_update(net->vlr, &cfg, t_sgs_resp_cb, t_sgs_paging_cb, t_sgs_mminfo_cb,
+				       "mme.test", VLR_LU_TYPE_IMSI_ATTACH, imsi, &lai, NULL) == 0);
+	OSMO_ASSERT(gsup_tx_confirmed);
+	VERBOSE_ASSERT(sgs_resp_accepted, == 0, "%d");
+	gsup_rx("10010809710000004026f00804036470f1" HLR_TO_VLR,
+		"12010809710000004026f0" VLR_TO_HLR);
+	gsup_rx("06010809710000004026f0" HLR_TO_VLR, NULL);
+	VERBOSE_ASSERT(sgs_resp_accepted, == 1, "%d");
+	vlr_sgs_tmsi_reall_compl(net->vlr, imsi);
+
+	btw("SGs Normal LU, new LAC: accepted locally, no GSUP, accept carries the new LAC");
+	lai.lac = 42;
+	OSMO_ASSERT(vlr_sgs_loc_update(net->vlr, &cfg, t_sgs_resp_cb, t_sgs_paging_cb, t_sgs_mminfo_cb,
+				       "mme.test", VLR_LU_TYPE_REGULAR, imsi, &lai, NULL) == 0);
+	VERBOSE_ASSERT(sgs_resp_accepted, == 2, "%d");
+	VERBOSE_ASSERT(sgs_resp_lac, == 42, "%u");
+
+	btw("again (periodic-TAU keep-alive): still local");
+	OSMO_ASSERT(vlr_sgs_loc_update(net->vlr, &cfg, t_sgs_resp_cb, t_sgs_paging_cb, t_sgs_mminfo_cb,
+				       "mme.test", VLR_LU_TYPE_REGULAR, imsi, &lai, NULL) == 0);
+	VERBOSE_ASSERT(sgs_resp_accepted, == 3, "%d");
+
+	btw("X3213 = 0: SGs Normal LU goes to the HLR again");
+	OSMO_ASSERT(osmo_tdef_set(vlr_tdefs, -3213, 0, OSMO_TDEF_M) == 0);
+	gsup_expect_tx("04010809710000004026f0" CN_DOMAIN VLR_TO_HLR);
+	OSMO_ASSERT(vlr_sgs_loc_update(net->vlr, &cfg, t_sgs_resp_cb, t_sgs_paging_cb, t_sgs_mminfo_cb,
+				       "mme.test", VLR_LU_TYPE_REGULAR, imsi, &lai, NULL) == 0);
+	OSMO_ASSERT(gsup_tx_confirmed);
+	VERBOSE_ASSERT(sgs_resp_accepted, == 3, "%d");
+	gsup_rx("06010809710000004026f0" HLR_TO_VLR, NULL);
+	VERBOSE_ASSERT(sgs_resp_accepted, == 4, "%d");
+	OSMO_ASSERT(osmo_tdef_set(vlr_tdefs, -3213, 240, OSMO_TDEF_M) == 0);
+
+	btw("SGs IMSI attach of the confirmed subscriber still goes to the HLR");
+	gsup_expect_tx("04010809710000004026f0" CN_DOMAIN VLR_TO_HLR);
+	OSMO_ASSERT(vlr_sgs_loc_update(net->vlr, &cfg, t_sgs_resp_cb, t_sgs_paging_cb, t_sgs_mminfo_cb,
+				       "mme.test", VLR_LU_TYPE_IMSI_ATTACH, imsi, &lai, NULL) == 0);
+	OSMO_ASSERT(gsup_tx_confirmed);
+	gsup_rx("06010809710000004026f0" HLR_TO_VLR, NULL);
+	VERBOSE_ASSERT(sgs_resp_accepted, == 5, "%d");
+	VERBOSE_ASSERT(sgs_resp_rejected, == 0, "%d");
+
+	clear_vlr();
+	comment_end();
+}
+
 msc_vlr_test_func_t msc_vlr_tests[] = {
+	test_no_authen_sgs_local_lu,
+	test_no_authen_local_lu,
 	test_no_authen,
 	test_no_authen_tmsi,
 	test_no_authen_imei,

@@ -155,6 +155,8 @@ struct vlr_subscr {
 	bool conf_by_radio_contact_ind;			/* 2.7.4.1 */
 	bool sub_dataconf_by_hlr_ind;			/* 2.7.4.2 */
 	bool loc_conf_in_hlr_ind;			/* 2.7.4.3 */
+	/* CLOCK_MONOTONIC secs of the last UpdateLocation ack (0 = never) */
+	time_t hlr_conf_at;
 	bool dormant_ind;				/* 2.7.8 */
 	bool cancel_loc_rx;				/* 2.7.8A */
 	bool ms_not_reachable_flag;			/* 2.10.2 (MNRF) */
@@ -202,6 +204,8 @@ struct vlr_subscr {
 		struct osmo_timer_list Ts5;
 		bool last_eutran_plmn_present;
 		struct osmo_plmn_id last_eutran_plmn;
+		/* Set by vlr_sgs_loc_update(): accept this LU without HLR UL */
+		bool local_lu;
 	} sgs;
 
 	struct osmo_gsm48_classmark classmark;
@@ -362,6 +366,7 @@ void vlr_loc_update_cancel(struct osmo_fsm_inst *fi,
 /* tell the VLR that the RAN connection is gone */
 int vlr_subscr_disconnected(struct vlr_subscr *vsub);
 bool vlr_subscr_expire(struct vlr_subscr *vsub);
+bool vlr_subscr_hlr_conf_fresh(struct vlr_subscr *vsub);
 int vlr_subscr_rx_id_resp(struct vlr_subscr *vsub, const struct osmo_mobile_identity *mi);
 int vlr_subscr_rx_auth_resp(struct vlr_subscr *vsub, bool is_r99, bool is_utran,
 			    const uint8_t *res, uint8_t res_len);

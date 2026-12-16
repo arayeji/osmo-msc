@@ -171,6 +171,16 @@ int vlr_sgs_loc_update(struct vlr_instance *vlr, struct vlr_sgs_cfg *cfg,
 	vlr_subscr_set_last_used_eutran_plmn_id(vsub, last_eutran_plmn);
 	OSMO_STRLCPY_ARRAY(vsub->sgs.mme_name, mme_name);
 
+	/* TS 23.012 4.1.2.1 / 29.118 5.2.2.3: a Normal LU of a subscriber that is
+	 * SGs-associated, attached and confirmed by the HLR is accepted by the VLR
+	 * without UpdateLocation. Every SGs LU used to go to the HLR, and the MME
+	 * sends one per periodic TAU: ~200 MAP UL/s to MCI and Irancell. */
+	vsub->sgs.local_lu = (type != VLR_LU_TYPE_IMSI_ATTACH
+			      && vsub->sgs_fsm->state == SGS_UE_ST_ASSOCIATED
+			      && vsub->lu_complete
+			      && !vsub->imsi_detached_flag
+			      && vlr_subscr_hlr_conf_fresh(vsub));
+
 	osmo_fsm_inst_dispatch(vsub->sgs_fsm, SGS_UE_E_RX_LU_FROM_MME, NULL);
 
 	/* FIXME: Use the "type" type parameter (for what is it useful?) */
@@ -200,6 +210,15 @@ int vlr_sgs_loc_update(struct vlr_instance *vlr, struct vlr_sgs_cfg *cfg,
 		}
 	}
 
+
+	/* Local accept (see above). Last use of vsub here: the accept path
+	 * releases the VSUB_USE_SGS_LU reference taken at the top. */
+	if (vsub->sgs.local_lu) {
+		struct sgs_lu_response r = { .accepted = true, .vsub = vsub };
+		vsub->sgs.local_lu = false;
+		if (vsub->sgs_fsm->state == SGS_UE_ST_LA_UPD_PRES)
+			vsub->sgs.response_cb(&r);
+	}
 	return 0;
 }
 

@@ -207,6 +207,10 @@ struct osmo_tdef msc_tdefs_vlr[] = {
 	{ .T = 3270, .default_val = 12, .desc = "Identification procedure" },
 	{ .T = -3212, .default_val = 0, .unit = OSMO_TDEF_M,
 	  .desc = "SGs (CSFB) subscriber expiration timeout, refreshed on each SGs LU (0 = never expire, as per spec)" },
+	{ .T = -3213, .default_val = 240, .unit = OSMO_TDEF_M,
+	  .desc = "Max age of the HLR confirmation of a known subscriber: a Normal/Periodic LU within this VLR"
+		  " is completed locally (TS 23.012 4.1.2.1) unless the last UpdateLocation ack is older than this"
+		  " (0 = send UpdateLocation on every LU, the old behaviour)" },
 	{ /* terminator */ }
 };
 
@@ -1293,12 +1297,35 @@ static int vlr_subscr_handle_isd_req(struct vlr_subscr *vsub,
 	return vlr_subscr_tx_gsup_message(vsub, &gsup_reply);
 }
 
+/*! True when the HLR has confirmed this subscriber's data and location recently
+ *  enough (X3213) that a Normal/Periodic LU within this VLR needs no UpdateLocation
+ *  (TS 23.012 4.1.2.1). X3213 = 0 disables this (always update the HLR). */
+bool vlr_subscr_hlr_conf_fresh(struct vlr_subscr *vsub)
+{
+	unsigned long max_age = osmo_tdef_get(vlr_tdefs, -3213, OSMO_TDEF_S, 0);
+	struct timespec now;
+
+	if (!max_age)
+		return false;
+	if (!vsub->sub_dataconf_by_hlr_ind || !vsub->loc_conf_in_hlr_ind)
+		return false;
+	if (vsub->cancel_loc_rx || !vsub->msisdn[0])
+		return false;
+	if (!vsub->hlr_conf_at || osmo_clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+		return false;
+	return now.tv_sec - vsub->hlr_conf_at < (time_t)max_age;
+}
+
 /* Handle UpdateLocation Result from HLR */
 static int vlr_subscr_handle_lu_res(struct vlr_subscr *vsub,
 				    const struct osmo_gsup_message *gsup)
 {
 	struct sgs_lu_response sgs_lu_response = {0};
 	bool sgs_lu_in_progress = false;
+	struct timespec now;
+
+	if (osmo_clock_gettime(CLOCK_MONOTONIC, &now) == 0)
+		vsub->hlr_conf_at = now.tv_sec;
 
 	if (vsub->sgs_fsm->state == SGS_UE_ST_LA_UPD_PRES)
 		sgs_lu_in_progress = true;

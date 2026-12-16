@@ -106,6 +106,11 @@ static void upd_hlr_vlr_fsm_wait_data(struct osmo_fsm_inst *fi, uint32_t event,
 		/* Inside Update_HLR_VLR after UpdateLocationAck */
 		vsub->sub_dataconf_by_hlr_ind = true;
 		vsub->loc_conf_in_hlr_ind = true;
+		{
+			struct timespec now;
+			if (osmo_clock_gettime(CLOCK_MONOTONIC, &now) == 0)
+				vsub->hlr_conf_at = now.tv_sec;
+		}
 		osmo_fsm_inst_state_chg(fi, UPD_HLR_VLR_S_DONE, 0, 0);
 		osmo_fsm_inst_term(fi, OSMO_FSM_TERM_REGULAR, NULL);
 		break;
@@ -808,12 +813,22 @@ static bool is_cmc_smc_to_be_attempted(struct lu_fsm_priv *lfp)
 	return lfp->is_utran || lfp->is_ciphering_to_be_attempted;
 }
 
-/* Determine if a HLR Update is required */
-static bool hlr_update_needed(struct vlr_subscr *vsub)
+/* Determine if a HLR Update is required (TS 23.012 4.1.2.1, Update_Location_Area_VLR).
+ *
+ * Every LU used to send UpdateLocation. Behind the IWF that is a MAP UpdateLocation
+ * (+ InsertSubscriberData) to the home HLR of the subscriber, and with the MME
+ * refreshing SGs on every periodic TAU (T3412 600 s) that was ~200 UL/s to the MCI
+ * and Irancell HLRs for subscribers that never left this VLR. A known subscriber
+ * whose data and location the HLR has confirmed, doing a Normal/Periodic LU within
+ * this VLR, needs no HLR update. IMSI attach, unconfirmed or cancelled records, a
+ * missing MSISDN and confirmations older than X3213 still go to the HLR.
+ * X3213 = 0 restores the old always-update behaviour. */
+static bool hlr_update_needed(struct vlr_subscr *vsub, enum vlr_lu_type lu_type,
+			      bool cancel_loc_rx)
 {
-	/* TODO: properly decide this, rather than always assuming we
-	 * need to update the HLR. */
-	return true;
+	if (lu_type == VLR_LU_TYPE_IMSI_ATTACH || cancel_loc_rx)
+		return true;
+	return !vlr_subscr_hlr_conf_fresh(vsub);
 }
 
 static inline struct lu_fsm_priv *lu_fsm_fi_priv(struct osmo_fsm_inst *fi);
@@ -934,10 +949,16 @@ static void vlr_loc_upd_post_ciph(struct osmo_fsm_inst *fi)
 	/* Update LAI */
 	vsub->cgi.lai = lfp->new_lai;
 	vsub->dormant_ind = false;
-	vsub->cancel_loc_rx = false;
-	if (hlr_update_needed(vsub)) {
-		vlr_loc_upd_node_4(fi);
-	} else {
+	{
+		bool cl_rx = vsub->cancel_loc_rx;
+		vsub->cancel_loc_rx = false;
+		if (hlr_update_needed(vsub, lfp->lu_type, cl_rx)) {
+			vlr_loc_upd_node_4(fi);
+			return;
+		}
+	}
+	LOGPFSM(fi, "HLR data and location confirmed, completing LU locally\n");
+	{
 		/* TODO: ADD Support */
 		/* TODO: Node A: PgA Support */
 		vlr_loc_upd_node_b(fi);
@@ -1122,7 +1143,9 @@ static int _lu_fsm_associate_vsub(struct osmo_fsm_inst *fi)
 			return -1;
 		}
 
-		vsub->sub_dataconf_by_hlr_ind = false;
+		/* Do not clear sub_dataconf_by_hlr_ind here: a new record starts
+		 * unconfirmed anyway, and clearing it on every LU forced an HLR
+		 * UpdateLocation for every LU (see hlr_update_needed()). */
 		if (assoc_lfp_with_sub(fi, vsub)) {
 			vlr_subscr_put(vsub, __func__);
 			return -1; /* error, fsm failure invoked in assoc_lfp_with_sub() */
@@ -1139,7 +1162,9 @@ static int _lu_fsm_associate_vsub(struct osmo_fsm_inst *fi)
 			return -1;
 		}
 
-		vsub->sub_dataconf_by_hlr_ind = false;
+		/* Do not clear sub_dataconf_by_hlr_ind here: a new record starts
+		 * unconfirmed anyway, and clearing it on every LU forced an HLR
+		 * UpdateLocation for every LU (see hlr_update_needed()). */
 		if (assoc_lfp_with_sub(fi, vsub)) {
 			vlr_subscr_put(vsub, __func__);
 			return -1; /* error, fsm failure invoked in assoc_lfp_with_sub() */
@@ -1462,7 +1487,8 @@ static void lu_fsm_wait_imsi_onenter(struct osmo_fsm_inst *fi, uint32_t prev_sta
 static const struct osmo_fsm_state vlr_lu_fsm_states[] = {
 	[VLR_ULA_S_IDLE] = {
 		.in_event_mask = S(VLR_ULA_E_UPDATE_LA),
-		.out_state_mask = S(VLR_ULA_S_WAIT_IMEISV) |
+		.out_state_mask = S(VLR_ULA_S_WAIT_LU_COMPL) | /* local LU, hlr_update_needed() */
+				  S(VLR_ULA_S_WAIT_IMEISV) |
 				  S(VLR_ULA_S_WAIT_PVLR) |
 				  S(VLR_ULA_S_WAIT_IMSI) |
 				  S(VLR_ULA_S_WAIT_AUTH) |
@@ -1475,7 +1501,8 @@ static const struct osmo_fsm_state vlr_lu_fsm_states[] = {
 	},
 	[VLR_ULA_S_WAIT_IMEISV] = {
 		.in_event_mask = S(VLR_ULA_E_ID_IMEISV),
-		.out_state_mask = S(VLR_ULA_S_WAIT_PVLR) |
+		.out_state_mask = S(VLR_ULA_S_WAIT_LU_COMPL) | /* local LU, hlr_update_needed() */
+				  S(VLR_ULA_S_WAIT_PVLR) |
 				  S(VLR_ULA_S_WAIT_IMSI) |
 				  S(VLR_ULA_S_WAIT_AUTH) |
 				  S(VLR_ULA_S_WAIT_CIPH) |
@@ -1488,7 +1515,8 @@ static const struct osmo_fsm_state vlr_lu_fsm_states[] = {
 	[VLR_ULA_S_WAIT_PVLR] = {
 		.in_event_mask = S(VLR_ULA_E_SEND_ID_ACK) |
 				 S(VLR_ULA_E_SEND_ID_NACK),
-		.out_state_mask = S(VLR_ULA_S_WAIT_IMSI) |
+		.out_state_mask = S(VLR_ULA_S_WAIT_LU_COMPL) | /* local LU, hlr_update_needed() */
+				  S(VLR_ULA_S_WAIT_IMSI) |
 				  S(VLR_ULA_S_WAIT_AUTH) |
 				  S(VLR_ULA_S_WAIT_CIPH) |
 				  S(VLR_ULA_S_WAIT_HLR_CHECK_IMEI_EARLY) |
@@ -1517,7 +1545,8 @@ static const struct osmo_fsm_state vlr_lu_fsm_states[] = {
 	},
 	[VLR_ULA_S_WAIT_IMSI] = {
 		.in_event_mask = S(VLR_ULA_E_ID_IMSI),
-		.out_state_mask = S(VLR_ULA_S_WAIT_AUTH) |
+		.out_state_mask = S(VLR_ULA_S_WAIT_LU_COMPL) | /* local LU, hlr_update_needed() */
+				  S(VLR_ULA_S_WAIT_AUTH) |
 				  S(VLR_ULA_S_WAIT_CIPH) |
 				  S(VLR_ULA_S_WAIT_HLR_CHECK_IMEI_EARLY) |
 				  S(VLR_ULA_S_WAIT_HLR_UPD) |

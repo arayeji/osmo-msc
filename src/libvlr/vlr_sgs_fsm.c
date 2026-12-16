@@ -112,10 +112,16 @@ static void perform_lu(struct osmo_fsm_inst *fi)
 		}
 	}
 
-	rc = vlr_subscr_req_lu(vsub);
-	if (rc != 0) {
-		LOGPFSML(fi, LOGL_ERROR, "(sub %s) HLR LU request failed\n", vlr_subscr_name(vsub));
-		goto error;
+	if (vsub->sgs.local_lu) {
+		/* Accepted by vlr_sgs_loc_update() once the new LAI is stored. */
+		LOGPFSML(fi, LOGL_DEBUG, "(sub %s) HLR data confirmed, SGs LU accepted locally\n",
+			 vlr_subscr_name(vsub));
+	} else {
+		rc = vlr_subscr_req_lu(vsub);
+		if (rc != 0) {
+			LOGPFSML(fi, LOGL_ERROR, "(sub %s) HLR LU request failed\n", vlr_subscr_name(vsub));
+			goto error;
+		}
 	}
 
 	osmo_fsm_inst_state_chg(fi, SGS_UE_ST_LA_UPD_PRES, 0, 0);
