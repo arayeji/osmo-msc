@@ -128,9 +128,20 @@ struct paging_request *paging_request_start(struct vlr_subscr *vsub, enum paging
 void paging_request_join_vsub(struct vlr_subscr *keep_vsub, struct vlr_subscr *discarding_vsub)
 {
 	struct paging_request *pr;
+	struct timeval remaining;
+	int secs = 10;
+
+	/* The paging requests point at their transactions: move those as well,
+	 * or the discarded entry's trans_free_for_vsub() frees them. */
+	trans_move_vsub(discarding_vsub, keep_vsub);
 
 	if (!discarding_vsub->cs.is_paging)
 		return;
+
+	if (osmo_timer_pending(&discarding_vsub->cs.paging_response_timer)
+	    && osmo_timer_remaining(&discarding_vsub->cs.paging_response_timer, NULL, &remaining) == 0
+	    && remaining.tv_sec + 1 > secs)
+		secs = remaining.tv_sec + 1;
 
 	/* transfer all Paging Response callbacks */
 	while ((pr = llist_first_entry_or_null(&discarding_vsub->cs.requests, struct paging_request, entry))) {
@@ -143,6 +154,11 @@ void paging_request_join_vsub(struct vlr_subscr *keep_vsub, struct vlr_subscr *d
 	if (!keep_vsub->cs.is_paging && !llist_empty(&keep_vsub->cs.requests)) {
 		vlr_subscr_get(keep_vsub, VSUB_USE_PAGING);
 		keep_vsub->cs.is_paging = true;
+		/* The discarded entry's timer is deleted below: the survivor
+		 * needs its own, or a LU that never completes leaves the call
+		 * waiting forever. At least T-4 from now, so the LU can finish. */
+		osmo_timer_setup(&keep_vsub->cs.paging_response_timer, paging_response_timer_cb, keep_vsub);
+		osmo_timer_schedule(&keep_vsub->cs.paging_response_timer, secs, 0);
 	}
 
 	/* Already made sure at the top of this function that discarding_vsub->cs.is_paging == true */

@@ -411,6 +411,36 @@ void trans_conn_closed(struct msc_a *msc_a)
 	msc_a_put(msc_a, __func__);
 }
 
+/* dedup: a Location Updating with an unknown TMSI resolved (via Identity
+ * Request) to a VLR entry that has an MT call or SMS pending on Paging, e.g. a
+ * CSFB MT call where the MS does a LU with CSMT in a different LA. Hand those
+ * pending transactions (not yet bound to a connection) to the entry that
+ * survives, so that trans_free_for_vsub() on the discarded entry does not kill
+ * the call that the LU is about to answer. */
+void trans_move_vsub(struct vlr_subscr *from, struct vlr_subscr *to)
+{
+	struct gsm_network *net;
+	struct gsm_trans *trans;
+
+	if (!from || !to || from == to || !from->vlr)
+		return;
+	net = from->vlr->user_ctx;
+	if (!net)
+		return;
+
+	llist_for_each_entry(trans, &net->trans_list, entry) {
+		const char *use;
+		if (trans->vsub != from || trans->msc_a)
+			continue;
+		use = trans_vsub_use(trans->type);
+		vlr_subscr_get(to, use);
+		trans->vsub = to;
+		if (osmo_use_count_by(&from->use_count, use))
+			vlr_subscr_put(from, use);
+		LOG_TRANS(trans, LOGL_NOTICE, "Pending transaction moved to the surviving VLR entry\n");
+	}
+}
+
 /* Free leftover CC/SMS/SS trans on a VLR entry being discarded (dedup).
  * Paging trans have msc_a == NULL so trans_conn_closed never sees them. */
 void trans_free_for_vsub(struct vlr_subscr *vsub)

@@ -238,6 +238,7 @@ int trans_assign_trans_id(const struct gsm_network *net, const struct vlr_subscr
 struct gsm_trans *trans_has_conn(const struct msc_a *msc_a);
 void trans_conn_closed(struct msc_a *msc_a);
 void trans_free_for_vsub(struct vlr_subscr *vsub);
+void trans_move_vsub(struct vlr_subscr *from, struct vlr_subscr *to);
 
 static inline int trans_log_subsys(enum trans_type type)
 {

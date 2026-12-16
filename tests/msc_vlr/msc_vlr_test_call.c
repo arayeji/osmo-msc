@@ -459,6 +459,69 @@ static void test_call_mt()
 	comment_end();
 }
 
+static void test_call_mt_csmt_lu_unknown_tmsi()
+{
+	struct gsm_mncc mncc = {
+		.imsi = IMSI,
+		.callref = 0x423,
+		.fields = MNCC_F_BEARER_CAP,
+		.bearer_cap = {
+			.speech_ver = { GSM48_BCAP_SV_FR, -1 },
+		},
+	};
+
+	comment_start();
+	fake_time_start();
+
+	lu_geran_noauth();
+
+	BTW("MNCC asks us to setup an MT call, causing Paging");
+	paging_expect_imsi(IMSI);
+	paging_sent = false;
+	mncc_sends_to_cc(MNCC_SETUP_REQ, &mncc);
+	VERBOSE_ASSERT(paging_sent, == true, "%d");
+
+	btw("Instead of a Paging Response, the MS does a LU with CSMT (CSFB MT into another LA),"
+	    " with a TMSI that the VLR does not know: VLR asks for the IMSI");
+	lu_result_sent = RES_NONE;
+	dtap_expect_tx("051801");
+	ms_sends_msg("0508" /* MM LU */
+		     "7" /* ciph key seq: no key available */
+		     "0" /* LU type: normal */
+		     "09f107" "0017" /* LAI, LAC */
+		     "57" /* classmark 1 */
+		     "05f4" "deadbeef" /* unknown TMSI */
+		     "c1" /* Additional update parameters: CSMT */
+		     );
+	OSMO_ASSERT(dtap_tx_confirmed);
+
+	btw("MS sends its IMSI: the VLR replaces the paged entry with this one and sends GSUP LU to HLR");
+	gsup_expect_tx("04010809710000000156f0280102" VLR_TO_HLR);
+	ms_sends_msg("0559" "089910070000106005");
+	OSMO_ASSERT(gsup_tx_confirmed);
+
+	gsup_rx("10010809710000000156f00804036470f1" HLR_TO_VLR,
+		"12010809710000000156f0" VLR_TO_HLR);
+	VERBOSE_ASSERT(lu_result_sent, == RES_NONE, "%d");
+
+	btw("HLR sends UL result: LU accepted, and the paged MT call goes on with CC Setup on this conn");
+	dtap_expect_tx("0305" /* CC: Setup */ "0401a0" /* Bearer Cap */);
+	gsup_rx("06010809710000000156f0" HLR_TO_VLR, NULL);
+	VERBOSE_ASSERT(lu_result_sent, == RES_ACCEPT, "%d");
+	OSMO_ASSERT(dtap_tx_confirmed);
+
+	BTW("Call is released");
+	cc_to_mncc_expect_tx("", MNCC_REJ_IND);
+	expect_bssap_clear();
+	ms_sends_msg("836a" /* CC: Release Complete */);
+	OSMO_ASSERT(cc_to_mncc_tx_confirmed);
+
+	ran_sends_clear_complete();
+	EXPECT_CONN_COUNT(0);
+	clear_vlr();
+	comment_end();
+}
+
 static void test_call_mt2()
 {
 	struct gsm_mncc mncc = {
@@ -1638,6 +1701,7 @@ msc_vlr_test_func_t msc_vlr_tests[] = {
 	test_call_mo,
 	test_call_mt,
 	test_call_mt2,
+	test_call_mt_csmt_lu_unknown_tmsi,
 	test_call_mo_to_unknown,
 	test_call_mo_to_unknown_timeout,
 	test_codecs,
