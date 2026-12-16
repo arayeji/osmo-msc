@@ -147,6 +147,41 @@ static const char *incoming_route(enum osmo_rat_type ran)
 	}
 }
 
+/* RAN-side route name: configured name for the RAN peer's point code,
+ * else the configured name for the RAT, else the built-in RAT name. */
+static const char *ran_route(const struct gsm_network *net, enum osmo_rat_type ran,
+			     const char *bsc_pc)
+{
+	const char *n = NULL;
+	unsigned int i;
+
+	if (bsc_pc && bsc_pc[0]) {
+		uint32_t pc = strtoul(bsc_pc, NULL, 10);
+		for (i = 0; i < net->cdr.n_route_pc; i++)
+			if (net->cdr.route_pc[i].pc == pc)
+				return net->cdr.route_pc[i].name;
+	}
+	switch (ran) {
+	case OSMO_RAT_GERAN_A:
+		n = net->cdr.route_geran;
+		break;
+	case OSMO_RAT_UTRAN_IU:
+		n = net->cdr.route_utran;
+		break;
+	case OSMO_RAT_EUTRAN_SGS:
+		n = net->cdr.route_sgs;
+		break;
+	default:
+		break;
+	}
+	return (n && n[0]) ? n : incoming_route(ran);
+}
+
+static const char *mncc_route(const struct gsm_network *net)
+{
+	return (net->cdr.route_mncc && net->cdr.route_mncc[0]) ? net->cdr.route_mncc : "MNCC";
+}
+
 static const char *trans_codec_name(const struct gsm_trans *trans)
 {
 	if (!trans || trans->type != TRANS_CC)
@@ -511,6 +546,7 @@ static void emit_row(struct gsm_network *net, struct vlr_subscr *vsub,
 	const char *imsi = "", *imei = "", *imeisv = "", *msisdn = "", *mme = "";
 	enum osmo_rat_type ran;
 	const char *entity;
+	const char *in_route, *out_route;
 
 	if (!cdr_enabled(net))
 		return;
@@ -546,6 +582,19 @@ static void emit_row(struct gsm_network *net, struct vlr_subscr *vsub,
 	fill_bsc_pc(trans, msc_a, bsc_pc, sizeof(bsc_pc));
 	fill_cipher(trans, msc_a, cipher, sizeof(cipher));
 
+	/* MO call: RAN -> MNCC. MT call: MNCC -> RAN. Other records: RAN in,
+	 * caller's outgoing route out (NULL = the RAN side again). */
+	if (record_type == MSC_CDR_MOC) {
+		in_route = ran_route(net, ran, bsc_pc);
+		out_route = mncc_route(net);
+	} else if (record_type == MSC_CDR_MTC) {
+		in_route = mncc_route(net);
+		out_route = ran_route(net, ran, bsc_pc);
+	} else {
+		in_route = ran_route(net, ran, bsc_pc);
+		out_route = outgoing_route ? outgoing_route : in_route;
+	}
+
 	snprintf(line, sizeof(line),
 		 "%d,%" PRIu64 ",%d,%d,"
 		 "%s,%s,"
@@ -573,7 +622,7 @@ static void emit_row(struct gsm_network *net, struct vlr_subscr *vsub,
 		 callref, callref,
 		 mcc, mnc, lac, ci, gai, mccmnc, mccmnc,
 		 osmo_rat_type_name(ran), system_type_str(ran),
-		 incoming_route(ran), outgoing_route ? outgoing_route : "",
+		 in_route, out_route,
 		 bsc_pc, cipher, classmark, hlr, mme, emergency,
 		 bearer ? bearer : "", codec ? codec : "",
 		 result ? result : "",
@@ -640,7 +689,7 @@ static void emit_call(struct gsm_trans *trans, bool partial)
 	else
 		result = "unanswered";
 
-	out_route = rec_type == MSC_CDR_MOC ? "MNCC" : incoming_route(ctx_ran(trans, NULL, trans->vsub));
+	out_route = NULL; /* emit_row names both legs for MO/MT calls */
 
 	emit_row(net, trans->vsub, trans, trans->msc_a,
 		 rec_type, trans->cdr.sequence_number, partial ? 1 : 0,
@@ -800,7 +849,7 @@ void msc_cdr_sms(struct gsm_trans *trans, struct gsm_sms *sms,
 		 0, 0,
 		 cft, diag,
 		 trans->callref,
-		 rec_type == MSC_CDR_MOSMS ? "SMSC" : incoming_route(ctx_ran(trans, NULL, trans->vsub)),
+		 rec_type == MSC_CDR_MOSMS ? "SMSC" : NULL,
 		 0, "", "",
 		 result ? result : "",
 		 dcs, pid, mr, tlen);
@@ -845,7 +894,7 @@ void msc_cdr_lu(struct gsm_network *net, struct vlr_subscr *vsub,
 		 0, 0,
 		 success ? CFT_NORMAL_RELEASE : CFT_UNSUCCESSFUL_ATTEMPT,
 		 "",
-		 0, incoming_route(ctx_ran(NULL, msc_a, vsub)),
+		 0, NULL,
 		 0, "", "", success ? "accepted" : "rejected",
 		 "", "", "", "");
 }

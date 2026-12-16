@@ -316,6 +316,17 @@ struct gsm_network {
 		char *filename;
 		bool trap;
 		char *recording_entity;
+		/* Route names written to incoming_route/outgoing_route. The RAN
+		 * side is named by RAN peer point code first, then by RAT; the
+		 * call-control side (osmo-sip-connector) by route_mncc. NULL
+		 * keeps the built-in names (UTRAN, GERAN, SGS, MNCC). */
+		char *route_utran, *route_geran, *route_sgs, *route_mncc;
+#define MSC_CDR_ROUTE_PC_MAX 16
+		struct {
+			uint32_t pc;
+			char name[32];
+		} route_pc[MSC_CDR_ROUTE_PC_MAX];
+		unsigned int n_route_pc;
 		unsigned int interval;
 		int rotate; /* enum msc_cdr_rotate */
 		struct osmo_timer_list rotate_timer;

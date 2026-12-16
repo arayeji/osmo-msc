@@ -759,6 +759,91 @@ DEFUN(cfg_msc_no_cdr_recording_entity, cfg_msc_no_cdr_recording_entity_cmd,
 	return CMD_SUCCESS;
 }
 
+static char **cdr_route_slot(const char *rat)
+{
+	if (!strcmp(rat, "utran"))
+		return &gsmnet->cdr.route_utran;
+	if (!strcmp(rat, "geran"))
+		return &gsmnet->cdr.route_geran;
+	if (!strcmp(rat, "sgs"))
+		return &gsmnet->cdr.route_sgs;
+	return &gsmnet->cdr.route_mncc;
+}
+
+#define CDR_ROUTE_HELP "Call Detail Records for CS calls and SMS\n" \
+	"Name written as incoming_route / outgoing_route\n"
+#define CDR_ROUTE_RAT_HELP "RAN side of calls over UTRAN (Iu)\n" \
+	"RAN side of calls over GERAN (A)\n" \
+	"RAN side of calls over SGs (CSFB)\n" \
+	"Call-control side (MNCC / osmo-sip-connector)\n"
+
+DEFUN(cfg_msc_cdr_route_name, cfg_msc_cdr_route_name_cmd,
+      "cdr route-name (utran|geran|sgs|mncc) NAME",
+      CDR_ROUTE_HELP CDR_ROUTE_RAT_HELP "Route name, at most 30 characters\n")
+{
+	if (strlen(argv[1]) > 30) {
+		vty_out(vty, "%% route name longer than 30 characters%s", VTY_NEWLINE);
+		return CMD_WARNING;
+	}
+	osmo_talloc_replace_string(gsmnet, cdr_route_slot(argv[0]), argv[1]);
+	return CMD_SUCCESS;
+}
+
+DEFUN(cfg_msc_no_cdr_route_name, cfg_msc_no_cdr_route_name_cmd,
+      "no cdr route-name (utran|geran|sgs|mncc)",
+      NO_STR CDR_ROUTE_HELP CDR_ROUTE_RAT_HELP)
+{
+	char **slot = cdr_route_slot(argv[0]);
+	talloc_free(*slot);
+	*slot = NULL;
+	return CMD_SUCCESS;
+}
+
+DEFUN(cfg_msc_cdr_route_name_pc, cfg_msc_cdr_route_name_pc_cmd,
+      "cdr route-name pc <0-16777215> NAME",
+      CDR_ROUTE_HELP "RAN peer (RNC/BSC) by SCCP point code\n"
+      "Point code, decimal\n" "Route name, at most 30 characters\n")
+{
+	uint32_t pc = atoi(argv[0]);
+	unsigned int i;
+
+	if (strlen(argv[1]) > 30) {
+		vty_out(vty, "%% route name longer than 30 characters%s", VTY_NEWLINE);
+		return CMD_WARNING;
+	}
+	for (i = 0; i < gsmnet->cdr.n_route_pc; i++)
+		if (gsmnet->cdr.route_pc[i].pc == pc)
+			break;
+	if (i == gsmnet->cdr.n_route_pc) {
+		if (i >= MSC_CDR_ROUTE_PC_MAX) {
+			vty_out(vty, "%% at most %u point-code route names%s",
+				MSC_CDR_ROUTE_PC_MAX, VTY_NEWLINE);
+			return CMD_WARNING;
+		}
+		gsmnet->cdr.n_route_pc++;
+	}
+	gsmnet->cdr.route_pc[i].pc = pc;
+	OSMO_STRLCPY_ARRAY(gsmnet->cdr.route_pc[i].name, argv[1]);
+	return CMD_SUCCESS;
+}
+
+DEFUN(cfg_msc_no_cdr_route_name_pc, cfg_msc_no_cdr_route_name_pc_cmd,
+      "no cdr route-name pc <0-16777215>",
+      NO_STR CDR_ROUTE_HELP "RAN peer (RNC/BSC) by SCCP point code\n"
+      "Point code, decimal\n")
+{
+	uint32_t pc = atoi(argv[0]);
+	unsigned int i;
+
+	for (i = 0; i < gsmnet->cdr.n_route_pc; i++) {
+		if (gsmnet->cdr.route_pc[i].pc != pc)
+			continue;
+		gsmnet->cdr.route_pc[i] = gsmnet->cdr.route_pc[--gsmnet->cdr.n_route_pc];
+		break;
+	}
+	return CMD_SUCCESS;
+}
+
 DEFUN(cfg_msc_cdr_interval, cfg_msc_cdr_interval_cmd,
       "cdr interval <1-2147483647>",
       "Call Detail Records for CS calls and SMS\n"
@@ -1026,6 +1111,20 @@ static int config_write_msc(struct vty *vty)
 		vty_out(vty, " cdr trap%s", VTY_NEWLINE);
 	if (gsmnet->cdr.recording_entity)
 		vty_out(vty, " cdr recording-entity %s%s", gsmnet->cdr.recording_entity, VTY_NEWLINE);
+	if (gsmnet->cdr.route_utran)
+		vty_out(vty, " cdr route-name utran %s%s", gsmnet->cdr.route_utran, VTY_NEWLINE);
+	if (gsmnet->cdr.route_geran)
+		vty_out(vty, " cdr route-name geran %s%s", gsmnet->cdr.route_geran, VTY_NEWLINE);
+	if (gsmnet->cdr.route_sgs)
+		vty_out(vty, " cdr route-name sgs %s%s", gsmnet->cdr.route_sgs, VTY_NEWLINE);
+	if (gsmnet->cdr.route_mncc)
+		vty_out(vty, " cdr route-name mncc %s%s", gsmnet->cdr.route_mncc, VTY_NEWLINE);
+	{
+		unsigned int i;
+		for (i = 0; i < gsmnet->cdr.n_route_pc; i++)
+			vty_out(vty, " cdr route-name pc %u %s%s", gsmnet->cdr.route_pc[i].pc,
+				gsmnet->cdr.route_pc[i].name, VTY_NEWLINE);
+	}
 	if (gsmnet->cdr.interval)
 		vty_out(vty, " cdr interval %u%s", gsmnet->cdr.interval, VTY_NEWLINE);
 	if (gsmnet->cdr.rotate == MSC_CDR_ROTATE_5MIN)
@@ -2365,6 +2464,10 @@ void msc_vty_init(struct gsm_network *msc_network)
 	install_element(MSC_NODE, &cfg_msc_no_cdr_trap_cmd);
 	install_element(MSC_NODE, &cfg_msc_cdr_recording_entity_cmd);
 	install_element(MSC_NODE, &cfg_msc_no_cdr_recording_entity_cmd);
+	install_element(MSC_NODE, &cfg_msc_cdr_route_name_cmd);
+	install_element(MSC_NODE, &cfg_msc_no_cdr_route_name_cmd);
+	install_element(MSC_NODE, &cfg_msc_cdr_route_name_pc_cmd);
+	install_element(MSC_NODE, &cfg_msc_no_cdr_route_name_pc_cmd);
 	install_element(MSC_NODE, &cfg_msc_cdr_interval_cmd);
 	install_element(MSC_NODE, &cfg_msc_no_cdr_interval_cmd);
 	install_element(MSC_NODE, &cfg_msc_cdr_rotate_cmd);
