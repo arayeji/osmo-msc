@@ -498,6 +498,11 @@ int vlr_subscr_purge(struct vlr_subscr *vsub)
 
 	vlr_rate_ctr_inc(vsub->vlr, VLR_CTR_GSUP_TX_PURGE_MS_REQ);
 
+	/* The HLR marks the MS purged: the next LU must reach the HLR again
+	 * (a local LU on the strength of an older confirmation would leave the
+	 * HLR answering absentSubscriber for a subscriber we serve). */
+	vsub->hlr_conf_at = 0;
+
 	gsup_msg.message_type = OSMO_GSUP_MSGT_PURGE_MS_REQUEST;
 
 	/* provide HLR number in case we know it */
