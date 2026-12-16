@@ -235,6 +235,19 @@ static void write_lu_location(struct ber_buf *w, int tag, const struct row *r)
 	ber_free(&inner);
 }
 
+/* osmo-msc keeps the 14-digit IMEI (TAC+SNR); the Huawei MSC wrote 15
+ * digits with the spare digit 0 (24.008 10.5.1.4). */
+static const char *imei15(const struct row *r, char *buf, size_t bl)
+{
+	const char *v = row_get(r, "served_imei");
+
+	if (v && strlen(v) == 14 && strspn(v, "0123456789") == 14) {
+		snprintf(buf, bl, "%s0", v);
+		return buf;
+	}
+	return v;
+}
+
 /* Old Huawei MSC filled translatedNumber only for national-format dialled
  * numbers (0XXXXXXXXXX -> 98XXXXXXXXXX). Use osmo's value when it has one. */
 static const char *translated_or_national(const struct row *r, char *buf, size_t bl)
@@ -323,6 +336,7 @@ static void fill_record(struct ber_buf *w, const struct cfg *c, const struct row
 					 row_get(r, "outgoing_route"));
 	const char *tz = c->timezone;
 	char xlat[40];
+	char imei_buf[20];
 
 	ber_ctx_int(w, 0, type);
 	digit_entity(c, r, entity, sizeof(entity));
@@ -330,7 +344,7 @@ static void fill_record(struct ber_buf *w, const struct cfg *c, const struct row
 	switch (type) {
 	case 0:
 		ber_ctx_tbcd(w, 1, row_get(r, "served_imsi"));
-		ber_ctx_tbcd(w, 2, row_get(r, "served_imei"));
+		ber_ctx_tbcd(w, 2, imei15(r, imei_buf, sizeof(imei_buf)));
 		ber_ctx_isdn(w, 3, row_get(r, "served_msisdn"));
 		ber_ctx_isdn(w, 4, row_get(r, "calling_number"));
 		ber_ctx_isdn(w, 5, row_get(r, "called_number"));
@@ -359,7 +373,7 @@ static void fill_record(struct ber_buf *w, const struct cfg *c, const struct row
 		break;
 	case 1:
 		ber_ctx_tbcd(w, 1, row_get(r, "served_imsi"));
-		ber_ctx_tbcd(w, 2, row_get(r, "served_imei"));
+		ber_ctx_tbcd(w, 2, imei15(r, imei_buf, sizeof(imei_buf)));
 		ber_ctx_isdn(w, 3, row_get(r, "served_msisdn"));
 		ber_ctx_isdn(w, 4, row_get(r, "calling_number"));
 		ber_ctx_isdn(w, 5, row_get(r, "connected_number"));
@@ -387,7 +401,7 @@ static void fill_record(struct ber_buf *w, const struct cfg *c, const struct row
 		break;
 	case 6:
 		ber_ctx_tbcd(w, 1, row_get(r, "served_imsi"));
-		ber_ctx_tbcd(w, 2, row_get(r, "served_imei"));
+		ber_ctx_tbcd(w, 2, imei15(r, imei_buf, sizeof(imei_buf)));
 		ber_ctx_isdn(w, 3, row_get(r, "served_msisdn"));
 		ber_ctx_isdn(w, 5, row_get(r, "service_centre"));
 		ber_ctx_isdn(w, 6, entity);
@@ -403,7 +417,7 @@ static void fill_record(struct ber_buf *w, const struct cfg *c, const struct row
 	case 7:
 		ber_ctx_isdn(w, 1, row_get(r, "service_centre"));
 		ber_ctx_tbcd(w, 2, row_get(r, "served_imsi"));
-		ber_ctx_tbcd(w, 3, row_get(r, "served_imei"));
+		ber_ctx_tbcd(w, 3, imei15(r, imei_buf, sizeof(imei_buf)));
 		ber_ctx_isdn(w, 4, row_get(r, "served_msisdn"));
 		ber_ctx_isdn(w, 6, entity);
 		write_location(w, 7, r);
@@ -417,7 +431,7 @@ static void fill_record(struct ber_buf *w, const struct cfg *c, const struct row
 		break;
 	case 10:
 		ber_ctx_tbcd(w, 1, row_get(r, "served_imsi"));
-		ber_ctx_tbcd(w, 2, row_get(r, "served_imei"));
+		ber_ctx_tbcd(w, 2, imei15(r, imei_buf, sizeof(imei_buf)));
 		ber_ctx_isdn(w, 3, row_get(r, "served_msisdn"));
 		ber_ctx_isdn(w, 5, entity);
 		write_location(w, 6, r);
