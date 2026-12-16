@@ -1084,6 +1084,29 @@ static int sgs_rx_loc_upd_req(struct sgs_connection *sgc, struct msgb *msg, cons
 	if (rc != 0) {
 		resp = gsm29118_create_lu_rej(imsi, GSM48_REJECT_NETWORK_FAILURE, NULL);
 		sgs_tx(sgc, resp);
+		return 0;
+	}
+
+	/* 3GPP TS 29.118 9.4.8: optional IMEISV, coded as the value part of
+	 * the 24.008 Mobile Identity IE. The MME has it from NAS Security Mode
+	 * Complete; keeping it gives SGs subscribers an IMEI in the CDRs
+	 * without an Identity Request (not possible over SGs anyway). */
+	if (TLVP_PRES_LEN(tp, SGSAP_IE_IMEISV, 1)) {
+		struct osmo_mobile_identity mi;
+		struct vlr_subscr *v;
+
+		if (osmo_mobile_identity_decode(&mi, TLVP_VAL(tp, SGSAP_IE_IMEISV),
+						TLVP_LEN(tp, SGSAP_IE_IMEISV), false) == 0
+		    && mi.type == GSM_MI_TYPE_IMEISV) {
+			v = vlr_subscr_find_by_imsi(gsm_network->vlr, imsi, __func__);
+			if (v) {
+				vlr_subscr_set_imeisv(v, mi.imeisv);
+				vlr_subscr_put(v, __func__);
+			}
+		} else {
+			LOGSGC(sgc, LOGL_NOTICE, "IMSI %s: SGsAP-LOCATION-UPDATE-REQUEST IMEISV IE "
+			       "not decodable, ignoring\n", imsi);
+		}
 	}
 
 	return 0;
