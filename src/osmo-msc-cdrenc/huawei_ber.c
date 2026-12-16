@@ -253,8 +253,19 @@ void ber_ctx_tbcd(struct ber_buf *b, int tag, const char *digits)
 
 void ber_ctx_isdn(struct ber_buf *b, int tag, const char *digits)
 {
+	/* At most 30 digits (TON/NPI + 15 octets): the OFCS number columns are
+	 * varchar(30), and a longer junk dial string (e.g. a 32-digit "*140*..."
+	 * typed as a call) fails the whole file's bulk insert. */
+	char capped[31];
 	uint8_t tmp[33];
-	size_t n = ber_tbcd_number(tmp, sizeof(tmp), digits, 0x91);
+	size_t n;
+
+	if (digits && strlen(digits) > 30) {
+		memcpy(capped, digits, 30);
+		capped[30] = '\0';
+		digits = capped;
+	}
+	n = ber_tbcd_number(tmp, sizeof(tmp), digits, 0x91);
 	ber_ctx_prim(b, tag, tmp, n);
 }
 

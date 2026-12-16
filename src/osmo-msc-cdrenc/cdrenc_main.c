@@ -61,7 +61,8 @@ static void cfg_defaults(struct cfg *c)
 	snprintf(c->csv_pattern, sizeof(c->csv_pattern), "osmo-msc.cdr.*");
 	snprintf(c->output_dir, sizeof(c->output_dir), "/var/lib/osmocom/huawei-cdr");
 	snprintf(c->done_dir, sizeof(c->done_dir), "/var/log/osmo-msc-cdr-done");
-	snprintf(c->entity, sizeof(c->entity), "0000");
+	/* Empty: use osmo-msc's recording_entity column (cdr recording-entity). */
+	c->entity[0] = '\0';
 	snprintf(c->file_prefix, sizeof(c->file_prefix), "bA");
 	snprintf(c->timezone, sizeof(c->timezone), "2b0000");
 	c->poll_seconds = 10;
@@ -234,6 +235,60 @@ static void write_lu_location(struct ber_buf *w, int tag, const struct row *r)
 	ber_free(&inner);
 }
 
+/* Old Huawei MSC filled translatedNumber only for national-format dialled
+ * numbers (0XXXXXXXXXX -> 98XXXXXXXXXX). Use osmo's value when it has one. */
+static const char *translated_or_national(const struct row *r, char *buf, size_t bl)
+{
+	const char *t = row_get(r, "translated_number");
+	const char *d = row_get(r, "called_number");
+
+	if (t && t[0])
+		return t;
+	if (d && d[0] == '0' && d[1] >= '1' && d[1] <= '9'
+	    && strspn(d, "0123456789") == strlen(d) && strlen(d) >= 8) {
+		snprintf(buf, bl, "98%s", d + 1);
+		return buf;
+	}
+	return "";
+}
+
+/* Huawei globalAreaID: 7-octet CGI/SAI (24.008 LAI + CI/SAC), not text.
+ * Uses the mcc/mnc/lac/ci CSV columns; falls back to the textual
+ * "MCC-MNC-LAC-CI" global_area_id. Omitted when MCC/MNC are unknown. */
+static void write_gaid(struct ber_buf *w, int tag, const struct row *r)
+{
+	char mcc[4] = "", mnc[4] = "";
+	const char *v;
+	int lac, ci;
+	uint8_t b[7];
+
+	v = row_get(r, "mcc"); if (v) snprintf(mcc, sizeof(mcc), "%s", v);
+	v = row_get(r, "mnc"); if (v) snprintf(mnc, sizeof(mnc), "%s", v);
+	lac = row_int(r, "lac", -1);
+	ci = row_int(r, "ci", 0);
+	v = row_get(r, "global_area_id");
+	if ((!mcc[0] || !mnc[0] || lac < 0) && v && v[0]) {
+		char m1[4] = "", m2[4] = "";
+		int l = -1, c = 0;
+		if (sscanf(v, "%3[0-9]-%3[0-9]-%d-%d", m1, m2, &l, &c) >= 3) {
+			snprintf(mcc, sizeof(mcc), "%s", m1);
+			snprintf(mnc, sizeof(mnc), "%s", m2);
+			lac = l; ci = c;
+		}
+	}
+	if (strlen(mcc) != 3 || strlen(mnc) < 2 || strspn(mcc, "0123456789") != 3
+	    || strspn(mnc, "0123456789") != strlen(mnc) || lac < 0)
+		return;
+	b[0] = (uint8_t)(((mcc[1] - '0') << 4) | (mcc[0] - '0'));
+	b[1] = (uint8_t)(((strlen(mnc) == 3 ? mnc[2] - '0' : 0xf) << 4) | (mcc[2] - '0'));
+	b[2] = (uint8_t)(((mnc[1] - '0') << 4) | (mnc[0] - '0'));
+	b[3] = (uint8_t)((lac >> 8) & 0xff);
+	b[4] = (uint8_t)(lac & 0xff);
+	b[5] = (uint8_t)((ci >> 8) & 0xff);
+	b[6] = (uint8_t)(ci & 0xff);
+	ber_ctx_prim(w, tag, b, sizeof(b));
+}
+
 static void write_route(struct ber_buf *w, int tag, const char *name)
 {
 	struct ber_buf inner;
@@ -246,6 +301,20 @@ static void write_route(struct ber_buf *w, int tag, const char *name)
 	ber_free(&inner);
 }
 
+/* First non-empty of up to three CSV time columns. Calls released before
+ * SETUP (CM Service then release) have only release_time, but the OFCS
+ * loader needs setupTime and seizureTime on every call record. */
+static const char *time_or(const struct row *r, const char *a, const char *b, const char *c)
+{
+	const char *v = row_get(r, a);
+
+	if (!v || !v[0])
+		v = row_get(r, b);
+	if (!v || !v[0])
+		v = row_get(r, c);
+	return v;
+}
+
 static void fill_record(struct ber_buf *w, const struct cfg *c, const struct row *r, int type)
 {
 	char entity[32];
@@ -253,6 +322,7 @@ static void fill_record(struct ber_buf *w, const struct cfg *c, const struct row
 	const char *outgoing = route_for(c, row_get(r, "called_number"),
 					 row_get(r, "outgoing_route"));
 	const char *tz = c->timezone;
+	char xlat[40];
 
 	ber_ctx_int(w, 0, type);
 	digit_entity(c, r, entity, sizeof(entity));
@@ -264,13 +334,13 @@ static void fill_record(struct ber_buf *w, const struct cfg *c, const struct row
 		ber_ctx_isdn(w, 3, row_get(r, "served_msisdn"));
 		ber_ctx_isdn(w, 4, row_get(r, "calling_number"));
 		ber_ctx_isdn(w, 5, row_get(r, "called_number"));
-		ber_ctx_isdn(w, 6, row_get(r, "translated_number"));
+		ber_ctx_isdn(w, 6, translated_or_national(r, xlat, sizeof(xlat)));
 		ber_ctx_isdn(w, 7, row_get(r, "connected_number"));
 		ber_ctx_isdn(w, 9, entity);
 		write_route(w, 10, incoming);
 		write_route(w, 11, outgoing);
 		write_location(w, 12, r);
-		ber_ctx_time_csv(w, 22, row_get(r, "seizure_time"), tz);
+		ber_ctx_time_csv(w, 22, time_or(r, "seizure_time", "setup_time", "release_time"), tz);
 		ber_ctx_time_csv(w, 23, row_get(r, "answer_time"), tz);
 		ber_ctx_time_csv(w, 24, row_get(r, "release_time"), tz);
 		ber_ctx_int(w, 25, row_int(r, "call_duration", 0));
@@ -279,11 +349,12 @@ static void fill_record(struct ber_buf *w, const struct cfg *c, const struct row
 		ber_ctx_callref(w, 38, row_get(r, "network_call_reference"));
 		ber_ctx_isdn(w, 39, entity);
 		ber_ctx_int(w, 61, row_int(r, "system_type", 0));
-		ber_ctx_ascii(w, 188, row_get(r, "global_area_id"));
+		write_gaid(w, 188, r);
 		ber_ctx_tbcd(w, 192, row_get(r, "first_mccmnc"));
 		ber_ctx_tbcd(w, 194, row_get(r, "last_mccmnc"));
-		ber_ctx_time_csv(w, 201, row_get(r, "setup_time"), tz);
+		ber_ctx_time_csv(w, 201, time_or(r, "setup_time", "seizure_time", "release_time"), tz);
 		ber_ctx_time_csv(w, 202, row_get(r, "alerting_time"), tz);
+		ber_ctx_int(w, 205, 3);
 		ber_ctx_int(w, 232, row_int(r, "record_number", 0));
 		break;
 	case 1:
@@ -296,7 +367,7 @@ static void fill_record(struct ber_buf *w, const struct cfg *c, const struct row
 		write_route(w, 7, incoming);
 		write_route(w, 8, outgoing);
 		write_location(w, 9, r);
-		ber_ctx_time_csv(w, 19, row_get(r, "seizure_time"), tz);
+		ber_ctx_time_csv(w, 19, time_or(r, "seizure_time", "setup_time", "release_time"), tz);
 		ber_ctx_time_csv(w, 20, row_get(r, "answer_time"), tz);
 		ber_ctx_time_csv(w, 21, row_get(r, "release_time"), tz);
 		ber_ctx_int(w, 22, row_int(r, "call_duration", 0));
@@ -305,12 +376,13 @@ static void fill_record(struct ber_buf *w, const struct cfg *c, const struct row
 		ber_ctx_callref(w, 33, row_get(r, "network_call_reference"));
 		ber_ctx_isdn(w, 34, entity);
 		ber_ctx_int(w, 46, row_int(r, "system_type", 0));
-		ber_ctx_ascii(w, 188, row_get(r, "global_area_id"));
+		write_gaid(w, 188, r);
 		ber_ctx_tbcd(w, 192, row_get(r, "first_mccmnc"));
 		ber_ctx_tbcd(w, 194, row_get(r, "last_mccmnc"));
-		ber_ctx_time_csv(w, 203, row_get(r, "setup_time"), tz);
+		ber_ctx_time_csv(w, 203, time_or(r, "setup_time", "seizure_time", "release_time"), tz);
 		ber_ctx_time_csv(w, 204, row_get(r, "alerting_time"), tz);
 		ber_ctx_isdn(w, 205, row_get(r, "called_number"));
+		ber_ctx_int(w, 208, 2);
 		ber_ctx_int(w, 232, row_int(r, "record_number", 0));
 		break;
 	case 6:
@@ -323,7 +395,7 @@ static void fill_record(struct ber_buf *w, const struct cfg *c, const struct row
 		ber_ctx_time_csv(w, 9, row_get(r, "origination_time"), tz);
 		ber_ctx_isdn(w, 12, row_get(r, "destination_number"));
 		ber_ctx_int(w, 14, row_int(r, "system_type", 0));
-		ber_ctx_ascii(w, 188, row_get(r, "global_area_id"));
+		write_gaid(w, 188, r);
 		ber_ctx_tbcd(w, 192, row_get(r, "first_mccmnc"));
 		ber_ctx_callref(w, 201, row_get(r, "call_reference"));
 		ber_ctx_int(w, 232, row_int(r, "record_number", 0));
@@ -337,7 +409,7 @@ static void fill_record(struct ber_buf *w, const struct cfg *c, const struct row
 		write_location(w, 7, r);
 		ber_ctx_time_csv(w, 8, row_get(r, "delivery_time"), tz);
 		ber_ctx_int(w, 11, row_int(r, "system_type", 0));
-		ber_ctx_ascii(w, 188, row_get(r, "global_area_id"));
+		write_gaid(w, 188, r);
 		ber_ctx_tbcd(w, 192, row_get(r, "first_mccmnc"));
 		ber_ctx_isdn(w, 201, row_get(r, "origination"));
 		ber_ctx_callref(w, 202, row_get(r, "call_reference"));
