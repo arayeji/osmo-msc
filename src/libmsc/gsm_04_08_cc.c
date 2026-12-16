@@ -1266,6 +1266,7 @@ static int gsm48_cc_rx_alerting(struct gsm_trans *trans, struct msgb *msg)
 	}
 
 	new_cc_state(trans, GSM_CSTATE_CALL_RECEIVED);
+	msc_cdr_note_alert(trans);
 
 	trans_cc_filter_run(trans);
 	rc = sdp_msg_to_sdp_str_buf(alerting.sdp, sizeof(alerting.sdp), &trans->cc.local);
@@ -1300,6 +1301,7 @@ static int gsm48_cc_tx_alerting(struct gsm_trans *trans, void *arg)
 		gsm48_encode_useruser(msg, 0, &alerting->useruser);
 
 	new_cc_state(trans, GSM_CSTATE_CALL_DELIVERED);
+	msc_cdr_note_alert(trans);
 
 	if (alerting->sdp[0])
 		rx_mncc_sdp(trans, alerting->msg_type, alerting->sdp,

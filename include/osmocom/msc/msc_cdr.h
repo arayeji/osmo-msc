@@ -35,6 +35,7 @@ void msc_cdr_note_setup(struct gsm_trans *trans, const struct gsm_mncc *setup);
 void msc_cdr_note_connected(struct gsm_trans *trans, const char *number);
 void msc_cdr_note_cause(struct gsm_trans *trans, const struct gsm_mncc_cause *cause);
 void msc_cdr_note_answer(struct gsm_trans *trans);
+void msc_cdr_note_alert(struct gsm_trans *trans);
 
 void msc_cdr_call(struct gsm_trans *trans);
 void msc_cdr_sms(struct gsm_trans *trans, struct gsm_sms *sms,

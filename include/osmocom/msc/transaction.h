@@ -190,6 +190,9 @@ struct gsm_trans {
 		time_t t_setup;
 		time_t t_answer;
 		time_t t_alert;
+		/* Last non-zero trans->callref. CC zeroes trans->callref on
+		 * MNCC release before trans_free() writes the CDR. */
+		uint32_t callref;
 		uint32_t setup_msg_type;
 		uint32_t sequence_number;
 		char calling[33];

@@ -700,7 +700,7 @@ static void emit_call(struct gsm_trans *trans, bool partial)
 		 trans->cdr.t_answer, now_t,
 		 0, 0,
 		 duration, ringing, cft, diag,
-		 trans->callref,
+		 trans->callref ? trans->callref : trans->cdr.callref,
 		 out_route,
 		 trans->cdr.emergency,
 		 itcap_name(trans->bearer_cap.transfer),
@@ -723,10 +723,17 @@ static void cdr_interval_cb(void *data)
 	cdr_arm_interval(trans);
 }
 
+static void cdr_keep_callref(struct gsm_trans *trans)
+{
+	if (trans->callref)
+		trans->cdr.callref = trans->callref;
+}
+
 void msc_cdr_note_setup(struct gsm_trans *trans, const struct gsm_mncc *setup)
 {
 	if (!trans || !setup)
 		return;
+	cdr_keep_callref(trans);
 
 	if (!trans->cdr.t_setup)
 		trans->cdr.t_setup = time(NULL);
@@ -772,16 +779,27 @@ void msc_cdr_note_cause(struct gsm_trans *trans, const struct gsm_mncc_cause *ca
 {
 	if (!trans || !cause)
 		return;
+	cdr_keep_callref(trans);
 	trans->cdr.cause_present = true;
 	trans->cdr.cause = cause->value;
 	trans->cdr.cause_loc = cause->location;
 	trans->cdr.cause_coding = cause->coding;
 }
 
+void msc_cdr_note_alert(struct gsm_trans *trans)
+{
+	if (!trans)
+		return;
+	cdr_keep_callref(trans);
+	if (!trans->cdr.t_alert)
+		trans->cdr.t_alert = time(NULL);
+}
+
 void msc_cdr_note_answer(struct gsm_trans *trans)
 {
 	if (!trans)
 		return;
+	cdr_keep_callref(trans);
 	if (!trans->cdr.t_answer)
 		trans->cdr.t_answer = time(NULL);
 	cdr_arm_interval(trans);
