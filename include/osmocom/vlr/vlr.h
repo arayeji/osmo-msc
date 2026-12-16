@@ -306,6 +306,9 @@ struct vlr_instance {
 		bool retrieve_imeisv_ciphered;
 		bool assign_tmsi;
 		bool check_imei_rqd;
+		/* With check_imei_rqd: request the IMEI from the MS and keep it,
+		 * but accept it locally instead of sending GSUP CHECK_IMEI. */
+		bool check_imei_local;
 		int auth_tuple_max_reuse_count;
 		bool auth_reuse_old_sets_on_error;
 		bool parq_retrieve_imsi;

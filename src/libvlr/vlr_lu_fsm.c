@@ -1409,6 +1409,12 @@ static void lu_fsm_wait_lu_compl(struct osmo_fsm_inst *fi, uint32_t event,
 		break;
 	case VLR_ULA_E_ID_IMEI:
 	case VLR_ULA_E_ID_IMEISV:
+		if (lfp->vsub->vlr->cfg.check_imei_local) {
+			/* No EIR: keep the IMEI (for CDRs), accept it here. */
+			osmo_fsm_inst_dispatch(lfp->lu_compl_vlr_fsm,
+					       LU_COMPL_VLR_E_IMEI_CHECK_ACK, NULL);
+			break;
+		}
 		/* Got the IMEI from ME, now send it to HLR */
 		vlr_subscr_tx_req_check_imei(lfp->vsub);
 		break;
