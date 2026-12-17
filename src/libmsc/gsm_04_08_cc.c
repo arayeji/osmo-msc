@@ -779,7 +779,9 @@ void gsm48_cc_rx_setup_cn_local_rtp_port_known(struct gsm_trans *trans)
 	mncc_recvmsg(trans->net, trans, MNCC_SETUP_IND, &setup);
 }
 
-static void rx_mncc_sdp(struct gsm_trans *trans, uint32_t mncc_msg_type, const char *sdp,
+/* Returns false if trans was freed in here (a failed re-assignment aborts the call and frees trans):
+ * the caller must not touch trans, msc_a or the call leg afterwards. */
+static bool rx_mncc_sdp(struct gsm_trans *trans, uint32_t mncc_msg_type, const char *sdp,
 			const struct gsm_mncc_bearer_cap *bcap)
 {
 	struct codec_filter *codecs = &trans->cc.codecs;
@@ -817,17 +819,17 @@ static void rx_mncc_sdp(struct gsm_trans *trans, uint32_t mncc_msg_type, const c
 	 * need to re-assign this call leg to match the remote leg. */
 	if (!sdp_audio_codec_is_set(&codecs->assignment)) {
 		/* Voice channel assignment has not completed. Do not interfere. */
-		return;
+		return true;
 	}
 	if (!trans->cc.remote.audio_codecs.count) {
 		/* Don't know remote codecs, nothing to do. */
-		return;
+		return true;
 	}
 	if (sdp_audio_codecs_by_descr(&trans->cc.remote.audio_codecs, &codecs->assignment)) {
 		/* The assigned codec is part of the remote codec set. All is well. */
 		/* TODO: maybe this should require exactly the *first* remote codec to match, because we cannot flexibly
 		 * transcode, and assume the actual payload we will receive is listed in the first place? */
-		return;
+		return true;
 	}
 
 	if (msc_a && osmo_timer_pending(&msc_a->cc.assignment_request_pending)) {
@@ -837,7 +839,16 @@ static void rx_mncc_sdp(struct gsm_trans *trans, uint32_t mncc_msg_type, const c
 		 * When we receive another MNCC with SDP from the remote call leg before this Re-Assignment is
 		 * completed, we must not trigger *another* Assignment Request, but instead wait for the Re-Assignment
 		 * to come back with a response first. */
-		return;
+		return true;
+	}
+
+	if (!trans->cc.local.audio_codecs.count) {
+		/* The remote offers nothing the MS/RAN can use (e.g. a G.711-only answer from a trunk).
+		 * Re-assignment can only fail, and failing aborts an already assigned (often answered) call.
+		 * Keep the current channel. */
+		LOG_TRANS(trans, LOGL_NOTICE, "Remote call leg has no codec usable here, keeping assigned codec: %s\n",
+			  codec_filter_to_str(&trans->cc.codecs, &trans->cc.local, &trans->cc.remote));
+		return true;
 	}
 
 	/* We've already completed Assignment of a voice channel (some time ago), and now the remote side has changed
@@ -845,6 +856,7 @@ static void rx_mncc_sdp(struct gsm_trans *trans, uint32_t mncc_msg_type, const c
 	LOG_TRANS(trans, LOGL_INFO, "Remote call leg mismatches assigned codec: %s\n",
 		  codec_filter_to_str(&trans->cc.codecs, &trans->cc.local, &trans->cc.remote));
 	msc_a_tx_assignment_cmd(trans->msc_a);
+	return trans_is_live(trans);
 }
 
 static int gsm48_cc_tx_setup_set_transaction_id(struct gsm_trans *trans)
@@ -892,8 +904,10 @@ static int gsm48_cc_tx_setup_select_codecs(struct gsm_trans *trans, const struct
 	case GSM48_BCAP_ITCAP_SPEECH:
 		/* if SDP is included in the MNCC, take that as definitive list
 		 * of remote audio codecs. */
-		rx_mncc_sdp(trans, setup->msg_type, setup->sdp,
-			    (setup->fields & MNCC_F_BEARER_CAP) ? &setup->bearer_cap : NULL);
+		/* trans_cc_filter_init() just cleared the assigned codec, so no re-assignment can start in
+		 * here and trans always survives. */
+		(void)rx_mncc_sdp(trans, setup->msg_type, setup->sdp,
+				  (setup->fields & MNCC_F_BEARER_CAP) ? &setup->bearer_cap : NULL);
 		/* rx_mncc_sdp() has called trans_cc_filter_run(trans); */
 		break;
 	case GSM48_BCAP_ITCAP_3k1_AUDIO:
@@ -1303,9 +1317,12 @@ static int gsm48_cc_tx_alerting(struct gsm_trans *trans, void *arg)
 	new_cc_state(trans, GSM_CSTATE_CALL_DELIVERED);
 	msc_cdr_note_alert(trans);
 
-	if (alerting->sdp[0])
-		rx_mncc_sdp(trans, alerting->msg_type, alerting->sdp,
-			    (alerting->fields & MNCC_F_BEARER_CAP) ? &alerting->bearer_cap : NULL);
+	if (alerting->sdp[0]
+	    && !rx_mncc_sdp(trans, alerting->msg_type, alerting->sdp,
+			    (alerting->fields & MNCC_F_BEARER_CAP) ? &alerting->bearer_cap : NULL)) {
+		msgb_free(msg);
+		return 0;
+	}
 
 	/* handle the MNCC event */
 	rc = trans_tx_gsm48(trans, msg);
@@ -1357,9 +1374,12 @@ static int gsm48_cc_tx_connect(struct gsm_trans *trans, void *arg)
 
 	new_cc_state(trans, GSM_CSTATE_CONNECT_IND);
 
-	if (connect->sdp[0])
-		rx_mncc_sdp(trans, connect->msg_type, connect->sdp,
-			    (connect->fields & MNCC_F_BEARER_CAP) ? &connect->bearer_cap : NULL);
+	if (connect->sdp[0]
+	    && !rx_mncc_sdp(trans, connect->msg_type, connect->sdp,
+			    (connect->fields & MNCC_F_BEARER_CAP) ? &connect->bearer_cap : NULL)) {
+		msgb_free(msg);
+		return 0;
+	}
 
 	return trans_tx_gsm48(trans, msg);
 }
@@ -2308,7 +2328,13 @@ static int tch_rtp_connect(struct gsm_network *net, const struct gsm_mncc_rtp *r
 
 	log_mncc_rx_tx(trans, "rx", (const union mncc_msg *)rtp);
 
-	rx_mncc_sdp(trans, rtp->msg_type, rtp->sdp, NULL);
+	if (!rx_mncc_sdp(trans, rtp->msg_type, rtp->sdp, NULL)) {
+		/* The call was aborted and trans freed (the MNCC release went out from trans_free). */
+		LOGP(DMNCC, LOGL_NOTICE, "callref 0x%x: call released while handling RTP connect\n", rtp->callref);
+		return 0;
+	}
+	if (!trans->msc_a)
+		return 0;
 
 	cl = trans->msc_a->cc.call_leg;
 	rtps = cl ? cl->rtp[RTP_TO_CN] : NULL;
@@ -2504,8 +2530,11 @@ static int mncc_tx_to_gsm_cc(struct gsm_network *net, const union mncc_msg *msg)
 		}
 
 		/* Remember remote SDP, if any */
-		rx_mncc_sdp(trans, data->msg_type, data->sdp,
-			    (data->fields & MNCC_F_BEARER_CAP) ? &data->bearer_cap : NULL);
+		if (!rx_mncc_sdp(trans, data->msg_type, data->sdp,
+				 (data->fields & MNCC_F_BEARER_CAP) ? &data->bearer_cap : NULL)) {
+			vlr_subscr_put(vsub, __func__);
+			return 0;
+		}
 
 		/* If subscriber has no conn */
 		if (!msc_a) {
