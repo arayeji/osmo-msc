@@ -173,6 +173,66 @@ static int ran_iu_decode_rab_assignment_response_decode_setup_ies(struct ran_dec
 	return 0;
 }
 
+/* A RAB-AssignmentResponse with no usable SetupOrModifiedList may still carry
+ * RAB-FailedList. That is a real assignment reject (the RNC answered), not an
+ * empty response. Emit ASSIGNMENT_FAILURE so msc_a releases at once instead of
+ * waiting for T-37. msc_a ignores the event when no assignment is pending, which
+ * keeps a late Failed response from tearing down a live call.
+ * Returns true if a failure was emitted. An absent, empty or undecodable Failed
+ * list returns false: do not invent a failure, keep the previous log-and-wait. */
+static bool ran_iu_decode_rab_assignment_failed(struct ran_dec *ran_iu_decode,
+						const RANAP_RAB_AssignmentResponseIEs_t *ies)
+{
+	RANAP_IE_t *ranap_ie;
+	RANAP_RAB_FailedItemIEs_t failed_ies;
+	const RANAP_RAB_FailedItem_t *item;
+	struct ran_msg ran_dec_msg;
+	int rc;
+	int rab_id = -1;
+
+	if (!(ies->presenceMask & RAB_ASSIGNMENTRESPONSEIES_RANAP_RAB_FAILEDLIST_PRESENT))
+		return false;
+
+	/* Same empty SEQUENCE OF / NULL array guard as the SetupOrModified path. */
+	if (!ies->raB_FailedList.raB_FailedList_ies.list.count
+	    || !ies->raB_FailedList.raB_FailedList_ies.list.array
+	    || !ies->raB_FailedList.raB_FailedList_ies.list.array[0]) {
+		LOG_RAN_IU_DEC(ran_iu_decode, LOGL_ERROR, "RAB Assignment Response has empty RAB Failed list\n");
+		return false;
+	}
+
+	ranap_ie = ies->raB_FailedList.raB_FailedList_ies.list.array[0];
+	if (!ranap_ie) {
+		LOG_RAN_IU_DEC(ran_iu_decode, LOGL_ERROR, "RAB Assignment Response has empty RAB Failed list\n");
+		return false;
+	}
+
+	rc = ranap_decode_rab_faileditemies_fromlist(&failed_ies, &ranap_ie->value);
+	if (rc) {
+		LOG_RAN_IU_DEC(ran_iu_decode, LOGL_ERROR,
+			       "Error in ranap_decode_rab_faileditemies(): rc=%d\n", rc);
+		return false;
+	}
+
+	item = &failed_ies.raB_FailedItem;
+	if (item->rAB_ID.buf && item->rAB_ID.size > 0)
+		rab_id = item->rAB_ID.buf[0];
+
+	LOG_RAN_IU_DEC(ran_iu_decode, LOGL_ERROR, "RAB Assignment failed for rab_id=%d: %s\n",
+		       rab_id, ranap_cause_str(&item->cause));
+
+	ran_dec_msg = (struct ran_msg){
+		.msg_type = RAN_MSG_ASSIGNMENT_FAILURE,
+		.msg_name = "RANAP RAB Assignment Response",
+		.assignment_failure = {
+			.bssap_cause = RAN_MSG_BSSAP_CAUSE_UNSET,
+		},
+	};
+	ran_decoded(ran_iu_decode, &ran_dec_msg);
+	ranap_free_rab_faileditemies(&failed_ies);
+	return true;
+}
+
 static void ran_iu_decode_rab_assignment_response(struct ran_dec *ran_iu_decode, const RANAP_RAB_AssignmentResponseIEs_t *ies)
 {
 	int rc;
@@ -180,19 +240,22 @@ static void ran_iu_decode_rab_assignment_response(struct ran_dec *ran_iu_decode,
 	RANAP_RAB_SetupOrModifiedItemIEs_t setup_ies;
 	struct ran_msg ran_dec_msg;
 	bool free_ies = false;
-
-	if (!(ies->presenceMask & RAB_ASSIGNMENTRESPONSEIES_RANAP_RAB_SETUPORMODIFIEDLIST_PRESENT)) {
-		/* RNC sends these constantly. Treating them as Assignment Failure
-		 * released live calls (rtp/MNCC) and SEGVd. Wait for T-37 instead. */
-		LOG_RAN_IU_DEC(ran_iu_decode, LOGL_ERROR, "RAB Assignment Response does not contain RAB information\n");
-		return;
-	}
+	bool setup_present = ies->presenceMask & RAB_ASSIGNMENTRESPONSEIES_RANAP_RAB_SETUPORMODIFIEDLIST_PRESENT;
 
 	/* Presence bit can be set with an empty SEQUENCE OF. array[0] then SEGVs. */
-	if (!ies->raB_SetupOrModifiedList.raB_SetupOrModifiedList_ies.list.count
+	if (!setup_present
+	    || !ies->raB_SetupOrModifiedList.raB_SetupOrModifiedList_ies.list.count
 	    || !ies->raB_SetupOrModifiedList.raB_SetupOrModifiedList_ies.list.array
 	    || !ies->raB_SetupOrModifiedList.raB_SetupOrModifiedList_ies.list.array[0]) {
-		LOG_RAN_IU_DEC(ran_iu_decode, LOGL_ERROR, "RAB Assignment Response has empty RAB list\n");
+		if (ran_iu_decode_rab_assignment_failed(ran_iu_decode, ies))
+			return;
+		/* No usable Setup list and no usable Failed list. Do not treat this
+		 * as Assignment Failure: empty/late responses previously released live
+		 * calls. Wait for T-37. */
+		if (!setup_present)
+			LOG_RAN_IU_DEC(ran_iu_decode, LOGL_ERROR, "RAB Assignment Response does not contain RAB information\n");
+		else
+			LOG_RAN_IU_DEC(ran_iu_decode, LOGL_ERROR, "RAB Assignment Response has empty RAB list\n");
 		return;
 	}
 
