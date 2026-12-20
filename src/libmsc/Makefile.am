@@ -46,6 +46,7 @@ libmsc_a_SOURCES = \
 	mncc_builtin.c \
 	mncc_sock.c \
 	mncc_call.c \
+	msc_camel.c \
 	msc_cdr.c \
 	msub.c \
 	msc_a.c \

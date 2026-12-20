@@ -68,6 +68,7 @@
 #include <osmocom/msc/ran_infra.h>
 #include <osmocom/msc/asci_vty.h>
 #include <osmocom/core/talloc.h>
+#include <osmocom/msc/msc_camel.h>
 #include <osmocom/msc/msc_cdr.h>
 
 static struct gsm_network *gsmnet = NULL;
@@ -1133,6 +1134,7 @@ static int config_write_msc(struct vty *vty)
 			vty_out(vty, " cdr route-name pc %u %s%s", gsmnet->cdr.route_pc[i].pc,
 				gsmnet->cdr.route_pc[i].name, VTY_NEWLINE);
 	}
+	msc_camel_vty_write(vty);
 	if (gsmnet->cdr.interval)
 		vty_out(vty, " cdr interval %u%s", gsmnet->cdr.interval, VTY_NEWLINE);
 	if (gsmnet->cdr.rotate == MSC_CDR_ROTATE_5MIN)
@@ -2466,6 +2468,7 @@ void msc_vty_init(struct gsm_network *msc_network)
 	install_element(MSC_NODE, &cfg_msc_emergency_msisdn_cmd);
 	install_element(MSC_NODE, &cfg_msc_sms_over_gsup_cmd);
 	install_element(MSC_NODE, &cfg_msc_no_sms_over_gsup_cmd);
+	msc_camel_vty_init();
 	install_element(MSC_NODE, &cfg_msc_cdr_filename_cmd);
 	install_element(MSC_NODE, &cfg_msc_no_cdr_filename_cmd);
 	install_element(MSC_NODE, &cfg_msc_cdr_trap_cmd);

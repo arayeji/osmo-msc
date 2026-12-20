@@ -9,6 +9,7 @@
 #include <osmocom/msc/gsm_04_11.h>
 #include <osmocom/msc/mncc.h>
 #include <osmocom/msc/msc_a.h>
+#include <osmocom/msc/msc_camel.h>
 #include <osmocom/msc/debug.h>
 #include <osmocom/msc/codec_filter.h>
 #include <osmocom/msc/csd_filter.h>
@@ -182,6 +183,14 @@ struct gsm_trans {
 		struct gsm_trans *peer;
 		enum bridge_state state;
 	} bridge;
+
+	/* CAMEL control of an MO call, see msc_camel.h */
+	struct {
+		enum msc_camel_state state;
+		uint32_t ref;
+		bool answered;
+		struct osmo_timer_list timer;
+	} camel;
 
 	/* CS/SMS CDR snapshot collected while the transaction is alive. */
 	struct {

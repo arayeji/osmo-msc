@@ -78,6 +78,7 @@
 static int gsm48_cc_tx_setup(struct gsm_trans *trans, void *arg);
 static int gsm48_cc_tx_release(struct gsm_trans *trans, void *arg);
 static int gsm48_cc_tx_disconnect(struct gsm_trans *trans, void *arg);
+static int gsm48_cc_tx_release_compl(struct gsm_trans *trans, void *arg);
 
 static int trans_tx_gsm48(struct gsm_trans *trans, struct msgb *msg)
 {
@@ -205,6 +206,7 @@ static void new_cc_state(struct gsm_trans *trans, int state)
 	if (state == GSM_CSTATE_ACTIVE) {
 		gsm48_stop_guard_timer(trans);
 		msc_cdr_note_answer(trans);
+		msc_camel_answer(trans);
 	}
 }
 
@@ -348,6 +350,7 @@ int mncc_release_ind(struct gsm_network *net, struct gsm_trans *trans,
  * gets called by trans_free, DO NOT CALL YOURSELF! */
 void _gsm48_cc_trans_free(struct gsm_trans *trans)
 {
+	msc_camel_end(trans, false, GSM48_CC_CAUSE_RESOURCE_UNAVAIL);
 	msc_cdr_call(trans);
 
 	gsm48_stop_cc_timer(trans);
@@ -724,8 +727,41 @@ static int gsm48_cc_rx_setup(struct gsm_trans *trans, struct msgb *msg)
 	setup.msg_type = MNCC_SETUP_IND;
 	trans->cc.msg = setup;
 	msc_cdr_note_setup(trans, &setup);
+	if (msc_camel_hold(trans))
+		return 0; /* continue in gsm48_cc_camel_go() */
 	return msc_a_try_call_assignment(trans);
 	/* continue in gsm48_cc_rx_setup_cn_local_rtp_port_known() */
+}
+
+/* The home network lets the held MO call start. */
+void gsm48_cc_camel_go(struct gsm_trans *trans)
+{
+	if (!trans->msc_a) {
+		trans->callref = 0;
+		trans_free(trans);
+		return;
+	}
+	msc_a_try_call_assignment(trans);
+}
+
+/* The home network refuses the held MO call, or ends the running one. */
+void gsm48_cc_camel_release(struct gsm_trans *trans, int cause)
+{
+	struct gsm_mncc rel = { .callref = trans->callref };
+
+	mncc_set_cause(&rel, GSM48_CAUSE_LOC_PRN_S_LU, cause);
+	if (!trans->cc.mncc_initiated) {
+		/* Nobody but the MS knows about this call yet. */
+		msc_cdr_note_cause(trans, &rel.cause);
+		gsm48_cc_tx_release_compl(trans, &rel);
+		return;
+	}
+	if (trans->callref) {
+		mncc_release_ind(trans->net, trans, trans->callref, GSM48_CAUSE_LOC_PRN_S_LU, cause);
+		trans->callref = 0;
+	}
+	if (gsm48_cc_tx_release(trans, &rel) < 0 && !trans->msc_a)
+		trans_free(trans);
 }
 
 /* Callback for MNCC_SETUP_IND waiting for the core network RTP port to be established by the MGW (via msc_a) */
@@ -1464,8 +1500,10 @@ static int gsm48_cc_rx_disconnect(struct gsm_trans *trans, struct msgb *msg)
 	unsigned int payload_len = msgb_l3len(msg) - sizeof(*gh);
 	struct tlv_parsed tp;
 	struct gsm_mncc disc;
+	bool held = msc_camel_is_held(trans->camel.state);
 
 	gsm48_stop_cc_timer(trans);
+	msc_camel_end(trans, true, GSM48_CC_CAUSE_NORM_CALL_CLEAR);
 
 	new_cc_state(trans, GSM_CSTATE_DISCONNECT_REQ);
 
@@ -1498,6 +1536,12 @@ static int gsm48_cc_rx_disconnect(struct gsm_trans *trans, struct msgb *msg)
 				 TLVP_VAL(&tp, GSM48_IE_SS_VERS)-1);
 	}
 
+	if (held) {
+		/* MNCC was never told about this call: nobody else will answer the MS. */
+		trans->callref = 0;
+		return gsm48_cc_tx_release(trans, &disc);
+	}
+
 	return mncc_recvmsg(trans->net, trans, MNCC_DISC_IND, &disc);
 }
 
@@ -1520,6 +1564,7 @@ static int gsm48_cc_tx_disconnect(struct gsm_trans *trans, void *arg)
 	gh->msg_type = GSM48_MT_CC_DISCONNECT;
 
 	gsm48_stop_cc_timer(trans);
+	msc_camel_end(trans, false, (disc->fields & MNCC_F_CAUSE) ? disc->cause.value : 0);
 	gsm48_start_cc_timer(trans, 0x306, GSM48_T306);
 
 	/* cause */
@@ -1554,9 +1599,11 @@ static int gsm48_cc_rx_release(struct gsm_trans *trans, struct msgb *msg)
 	unsigned int payload_len = msgb_l3len(msg) - sizeof(*gh);
 	struct tlv_parsed tp;
 	struct gsm_mncc rel;
+	bool held = msc_camel_is_held(trans->camel.state);
 	int rc;
 
 	gsm48_stop_cc_timer(trans);
+	msc_camel_end(trans, true, GSM48_CC_CAUSE_NORM_CALL_CLEAR);
 
 	memset(&rel, 0, sizeof(struct gsm_mncc));
 	rel.callref = trans->callref;
@@ -1594,7 +1641,8 @@ static int gsm48_cc_rx_release(struct gsm_trans *trans, struct msgb *msg)
 		rc = gsm48_tx_simple(trans->msc_a,
 				     GSM48_PDISC_CC | (trans->transaction_id << 4),
 				     GSM48_MT_CC_RELEASE_COMPL);
-		rc = mncc_recvmsg(trans->net, trans, MNCC_REL_IND, &rel);
+		if (!held)
+			rc = mncc_recvmsg(trans->net, trans, MNCC_REL_IND, &rel);
 	}
 
 	new_cc_state(trans, GSM_CSTATE_NULL);
@@ -1622,6 +1670,7 @@ static int gsm48_cc_tx_release(struct gsm_trans *trans, void *arg)
 	gh->msg_type = GSM48_MT_CC_RELEASE;
 
 	gsm48_stop_cc_timer(trans);
+	msc_camel_end(trans, false, (rel->fields & MNCC_F_CAUSE) ? rel->cause.value : 0);
 	gsm48_start_cc_timer(trans, 0x308, GSM48_T308);
 
 	/* cause */
@@ -1654,6 +1703,9 @@ static int gsm48_cc_rx_release_compl(struct gsm_trans *trans, struct msgb *msg)
 	int rc = 0;
 
 	gsm48_stop_cc_timer(trans);
+	if (msc_camel_is_held(trans->camel.state))
+		trans->callref = 0;	/* MNCC does not know this call */
+	msc_camel_end(trans, true, GSM48_CC_CAUSE_NORM_CALL_CLEAR);
 
 	memset(&rel, 0, sizeof(struct gsm_mncc));
 	rel.callref = trans->callref;
@@ -1718,6 +1770,7 @@ static int gsm48_cc_tx_release_compl(struct gsm_trans *trans, void *arg)
 	trans->callref = 0;
 
 	gsm48_stop_cc_timer(trans);
+	msc_camel_end(trans, false, (rel->fields & MNCC_F_CAUSE) ? rel->cause.value : 0);
 
 	/* cause */
 	if (rel->fields & MNCC_F_CAUSE)

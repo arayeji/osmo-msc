@@ -21,6 +21,13 @@
  *
  */
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <osmocom/msc/msc_camel.h>
+#include <osmocom/msc/transaction.h>
 #include "msc_vlr_tests.h"
 
 #include <osmocom/msc/gsm_04_08.h>
@@ -1697,6 +1704,488 @@ static void test_codecs(void)
 	comment_end();
 }
 
+/* ---- CAMEL control of MO calls (msc_camel.c): this test plays the IWF ---- */
+
+static int camel_ls = -1, camel_fd = -1;
+static char camel_rx[512];
+static unsigned int camel_ref;
+
+/* Run the main loop until a full line from the MSC arrives; NULL after a while. */
+static const char *camel_line(void)
+{
+	static char line[256];
+	int i;
+
+	for (i = 0; i < 100; i++) {
+		size_t l = strlen(camel_rx);
+		char *nl;
+		int n = recv(camel_fd, camel_rx + l, sizeof(camel_rx) - 1 - l, MSG_DONTWAIT);
+		if (n > 0)
+			camel_rx[l + n] = '\0';
+		nl = strchr(camel_rx, '\n');
+		if (nl) {
+			*nl = '\0';
+			OSMO_STRLCPY_ARRAY(line, camel_rx);
+			memmove(camel_rx, nl + 1, strlen(nl + 1) + 1);
+			if (!strcmp(line, "PING"))
+				continue;
+			return line;
+		}
+		osmo_select_main_ctx(1);
+		usleep(1000);
+	}
+	return NULL;
+}
+
+static void camel_pump(void)
+{
+	int i;
+	for (i = 0; i < 20; i++) {
+		osmo_select_main_ctx(1);
+		usleep(1000);
+	}
+}
+
+#define camel_expect(fmt, args...) do { \
+		char want[128]; \
+		const char *got = camel_line(); \
+		snprintf(want, sizeof(want), fmt, ##args); \
+		if (!got || strcmp(got, want)) { \
+			fprintf(stderr, "line %d: expected '%s', got '%s'\n", __LINE__, want, got ? got : "nothing"); \
+			OSMO_ASSERT(false); \
+		} \
+		btw("MSC told the gsmSSF: %.*s", (int)strcspn(want, " "), want); \
+	} while (0)
+
+static void camel_say(const char *fmt, ...)
+{
+	char b[128];
+	va_list ap;
+	va_start(ap, fmt);
+	vsnprintf(b, sizeof(b), fmt, ap);
+	va_end(ap);
+	btw("gsmSSF says: %.*s", (int)strcspn(b, " \n"), b);
+	OSMO_ASSERT(send(camel_fd, b, strlen(b), 0) == strlen(b));
+	camel_pump();
+}
+
+static void camel_accept(void)
+{
+	int i;
+	for (i = 0; i < 100; i++) {
+		osmo_select_main_ctx(1);
+		camel_fd = accept(camel_ls, NULL, NULL);
+		if (camel_fd >= 0)
+			break;
+		usleep(1000);
+	}
+	OSMO_ASSERT(camel_fd >= 0);
+	camel_rx[0] = '\0';
+	camel_pump();
+}
+
+static void camel_up(bool allow)
+{
+	struct sockaddr_in sa = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+	socklen_t sl = sizeof(sa);
+
+	camel_ls = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+	OSMO_ASSERT(camel_ls >= 0);
+	OSMO_ASSERT(bind(camel_ls, (struct sockaddr *)&sa, sizeof(sa)) == 0);
+	OSMO_ASSERT(listen(camel_ls, 4) == 0);
+	OSMO_ASSERT(getsockname(camel_ls, (struct sockaddr *)&sa, &sl) == 0);
+	msc_camel_set_fallback(allow);
+	msc_camel_add_prefix("90170");
+	OSMO_ASSERT(msc_camel_set_remote(net, "127.0.0.1", ntohs(sa.sin_port)) >= 0);
+	camel_accept();
+}
+
+static void camel_down(void)
+{
+	msc_camel_set_remote(net, NULL, 0);
+	if (camel_fd >= 0)
+		close(camel_fd);
+	close(camel_ls);
+	camel_fd = camel_ls = -1;
+}
+
+#define SETUP_123 "0385" "0406600402000581" "5e038121f3" "15020100" "4008" "04026000" "00021f00"
+#define SETUP_112 "0385" "0406600402000581" "5e038111f2" "15020100" "4008" "04026000" "00021f00"
+#define SETUP_EMERG "038e" "0406600402000581" "15020100" "4008" "04026000" "00021f00"
+
+/* MS is registered and has an authenticated connection for a call */
+static void camel_conn(void)
+{
+	fake_time_start();
+	lu_utran_tmsi();
+	auth_request_sent = false;
+	auth_request_expect_rand = "c187a53a5e6b9d573cac7c74451fd46d";
+	auth_request_expect_autn = "1843a645b98d00005b2d666af46c45d9";
+	cm_service_result_sent = RES_NONE;
+	ms_sends_msg("052471" "03575886" "089910070000106005");
+	expect_security_mode_ctrl(NULL, "1159ec926a50e98c034a6b7d7c9f418d");
+	ms_sends_msg("0554" "7db47cf7" "2104" "f81e4dc7");
+	ms_sends_security_mode_complete(1);
+}
+
+static void camel_setup(void)
+{
+	const char *l;
+	camel_conn();
+	BTW("SETUP: the call is held, nothing else starts");
+	ms_sends_msg(SETUP_123);
+	OSMO_ASSERT(!crcx_scheduled(RTP_TO_CN));
+	OSMO_ASSERT(!crcx_scheduled(RTP_TO_RAN));
+	l = camel_line();
+	OSMO_ASSERT(l);
+	/* ref imsi msisdn intl called sai */
+	OSMO_ASSERT(sscanf(l, "START %u ", &camel_ref) == 1);
+	l = strchr(l + 6, ' ') + 1;
+	btw("asked: %s", l);
+	btw("nothing else may start the held call");
+	OSMO_ASSERT(msc_a_try_call_assignment(llist_first_entry(&net->trans_list, struct gsm_trans, entry)) == 0);
+	OSMO_ASSERT(!crcx_scheduled(RTP_TO_CN));
+}
+
+static void camel_proceeds(struct gsm_mncc *mncc)
+{
+	struct gsm_mncc_rtp rtp = {};
+	OSMO_ASSERT(crcx_scheduled(RTP_TO_CN));
+	OSMO_ASSERT(crcx_scheduled(RTP_TO_RAN));
+	cc_to_mncc_expect_tx(IMSI, MNCC_SETUP_IND);
+	crcx_ok(RTP_TO_CN);
+	OSMO_ASSERT(cc_to_mncc_tx_confirmed);
+	mncc->callref = rtp.callref = cc_to_mncc_tx_got_callref;
+	mncc_sends_to_cc(MNCC_RTP_CREATE, &rtp);
+	expect_iu_rab_assignment();
+	crcx_ok(RTP_TO_RAN);
+	OSMO_ASSERT(iu_rab_assignment_sent);
+	cc_to_mncc_expect_tx("", MNCC_RTP_CREATE);
+	ms_sends_assignment_complete("AMR");
+	OSMO_ASSERT(cc_to_mncc_tx_confirmed);
+	dtap_expect_tx("8302");
+	mncc_sends_to_cc(MNCC_CALL_PROC_REQ, mncc);
+}
+
+static void camel_allowed(struct gsm_mncc *mncc)
+{
+	expect_crcx(RTP_TO_CN);
+	expect_crcx(RTP_TO_RAN);
+	camel_say("CONTINUE %u 1\n", camel_ref);
+	camel_proceeds(mncc);
+}
+
+static void camel_answered(struct gsm_mncc *mncc)
+{
+	dtap_expect_tx("8301");
+	mncc_sends_to_cc(MNCC_ALERT_REQ, mncc);
+	dtap_expect_tx("8307");
+	mncc_sends_to_cc(MNCC_SETUP_RSP, mncc);
+	cc_to_mncc_expect_tx("", MNCC_SETUP_COMPL_IND);
+	ms_sends_msg("03cf");
+	OSMO_ASSERT(cc_to_mncc_tx_confirmed);
+	camel_expect("ANSWER %u", camel_ref);
+}
+
+static void camel_finish(void)
+{
+	OSMO_ASSERT(iu_release_sent);
+	ran_sends_clear_complete();
+	EXPECT_CONN_COUNT(0);
+	OSMO_ASSERT(llist_empty(&net->trans_list));
+	clear_vlr();
+}
+
+/* The MS confirms our RELEASE, MNCC already knows */
+static void camel_ms_release_compl(void)
+{
+	expect_iu_release();
+	ms_sends_msg("036a");
+	camel_finish();
+}
+
+static void test_camel_allowed_caller_hangs_up(void)
+{
+	struct gsm_mncc mncc = { .imsi = IMSI };
+	comment_start();
+	camel_up(false);
+	camel_setup();
+	camel_allowed(&mncc);
+	camel_answered(&mncc);
+	fake_time_passes(3, 0);
+	cc_to_mncc_expect_tx("", MNCC_DISC_IND);
+	ms_sends_msg("032502e090");
+	OSMO_ASSERT(cc_to_mncc_tx_confirmed);
+	camel_expect("END %u 1 16", camel_ref);
+	dtap_expect_tx("832d");
+	mncc_sends_to_cc(MNCC_REL_REQ, &mncc);
+	cc_to_mncc_expect_tx("", MNCC_REL_CNF);
+	camel_ms_release_compl();
+	OSMO_ASSERT(!camel_line());
+	camel_down();
+	comment_end();
+}
+
+static void test_camel_released_at_end_of_credit(void)
+{
+	struct gsm_mncc mncc = { .imsi = IMSI };
+	comment_start();
+	camel_up(false);
+	camel_setup();
+	camel_allowed(&mncc);
+	camel_answered(&mncc);
+	btw("a repeated decision changes nothing");
+	camel_say("CONTINUE %u 0\n", camel_ref);
+	cc_to_mncc_expect_tx("", MNCC_REL_IND);
+	dtap_expect_tx("832d0802e19f");
+	camel_say("RELEASE %u 31\n", camel_ref);
+	OSMO_ASSERT(cc_to_mncc_tx_confirmed);
+	OSMO_ASSERT(dtap_tx_confirmed);
+	camel_ms_release_compl();
+	OSMO_ASSERT(!camel_line());
+	camel_down();
+	comment_end();
+}
+
+static void test_camel_refused(void)
+{
+	comment_start();
+	camel_up(false);
+	camel_setup();
+	dtap_expect_tx("832a0802e195");
+	expect_iu_release();
+	camel_say("RELEASE %u 21\n", camel_ref);
+	OSMO_ASSERT(dtap_tx_confirmed);
+	camel_finish();
+	OSMO_ASSERT(!camel_line());
+	camel_down();
+	comment_end();
+}
+
+static void test_camel_called_side_busy(void)
+{
+	struct gsm_mncc mncc = { .imsi = IMSI };
+	comment_start();
+	camel_up(false);
+	camel_setup();
+	camel_allowed(&mncc);
+	mncc_set_cause(&mncc, GSM48_CAUSE_LOC_PRN_S_LU, GSM48_CC_CAUSE_USER_BUSY);
+	dtap_expect_tx("832d0802e191");
+	mncc_sends_to_cc(MNCC_REL_REQ, &mncc);
+	camel_expect("END %u 3 17", camel_ref);
+	cc_to_mncc_expect_tx("", MNCC_REL_CNF);
+	camel_ms_release_compl();
+	camel_down();
+	comment_end();
+}
+
+static void test_camel_caller_gives_up_while_held(void)
+{
+	int i;
+	static const char *const how[] = { "032502e090" /* DISCONNECT */, "032d0802e090" /* RELEASE */, "036a" /* RELEASE COMPLETE */ };
+	comment_start();
+	for (i = 0; i < ARRAY_SIZE(how); i++) {
+		camel_up(false);
+		camel_setup();
+		if (i == 0)
+			dtap_expect_tx("832d0802e090");
+		else
+			expect_iu_release();
+		if (i == 1)
+			dtap_expect_tx("832a");
+		ms_sends_msg(how[i]);
+		camel_expect("END %u 6 16", camel_ref);
+		if (i == 0)
+			camel_ms_release_compl();
+		else
+			camel_finish();
+		btw("a late decision for the gone call is ignored");
+		camel_say("CONTINUE %u 1\n", camel_ref);
+		camel_say("RELEASE %u 31\n", camel_ref);
+		camel_down();
+	}
+	comment_end();
+}
+
+static void test_camel_redirected(void)
+{
+	struct gsm_mncc mncc = { .imsi = IMSI };
+	struct gsm_trans *trans;
+	comment_start();
+	camel_up(false);
+	camel_setup();
+	trans = llist_first_entry(&net->trans_list, struct gsm_trans, entry);
+	expect_crcx(RTP_TO_CN);
+	expect_crcx(RTP_TO_RAN);
+	camel_say("CONNECT %u 0 1 12345678\n", camel_ref);
+	OSMO_ASSERT(!strcmp(trans->cc.msg.called.number, "12345678") && trans->cc.msg.called.type == 1);
+	camel_proceeds(&mncc);
+	btw("not controlled: no reports, and the lost link does not matter");
+	close(camel_fd);
+	camel_fd = -1;
+	camel_pump();
+	dtap_expect_tx("832d");
+	mncc_sends_to_cc(MNCC_REL_REQ, &mncc);
+	cc_to_mncc_expect_tx("", MNCC_REL_CNF);
+	camel_ms_release_compl();
+	camel_down();
+	comment_end();
+}
+
+static void test_camel_no_reply(void)
+{
+	struct gsm_mncc mncc = { .imsi = IMSI };
+	comment_start();
+	camel_up(false);
+	camel_setup();
+	fake_time_passes(14, 0);
+	EXPECT_CONN_COUNT(1);
+	dtap_expect_tx("832a0802e1a9");
+	expect_iu_release();
+	fake_time_passes(1, 1);
+	OSMO_ASSERT(dtap_tx_confirmed);
+	camel_expect("END %u 6 16", camel_ref);
+	camel_finish();
+	camel_down();
+
+	BTW("same with fallback allow");
+	camel_up(true);
+	camel_setup();
+	expect_crcx(RTP_TO_CN);
+	expect_crcx(RTP_TO_RAN);
+	fake_time_passes(15, 1);
+	camel_proceeds(&mncc);
+	dtap_expect_tx("832d");
+	mncc_sends_to_cc(MNCC_REL_REQ, &mncc);
+	cc_to_mncc_expect_tx("", MNCC_REL_CNF);
+	camel_ms_release_compl();
+	camel_down();
+	comment_end();
+}
+
+static void test_camel_link_lost(void)
+{
+	struct gsm_mncc mncc = { .imsi = IMSI };
+	comment_start();
+
+	BTW("held call, refuse");
+	camel_up(false);
+	camel_setup();
+	dtap_expect_tx("832a0802e1a9");
+	expect_iu_release();
+	close(camel_fd);
+	camel_pump();
+	OSMO_ASSERT(dtap_tx_confirmed);
+	camel_finish();
+
+	BTW("no link at all, refuse");
+	camel_conn();
+	ms_sends_msg(SETUP_123);
+	EXPECT_CONN_COUNT(1);
+	dtap_expect_tx("832a0802e1a9");
+	expect_iu_release();
+	fake_time_passes(0, 1);
+	OSMO_ASSERT(dtap_tx_confirmed);
+	camel_finish();
+
+	BTW("the MSC reconnects by itself");
+	fake_time_passes(4, 0);
+	camel_accept();
+	camel_setup();
+	camel_allowed(&mncc);
+	camel_answered(&mncc);
+	BTW("running controlled call, refuse: released");
+	cc_to_mncc_expect_tx("", MNCC_REL_IND);
+	dtap_expect_tx("832d0802e1a9");
+	close(camel_fd);
+	camel_pump();
+	OSMO_ASSERT(cc_to_mncc_tx_confirmed);
+	OSMO_ASSERT(dtap_tx_confirmed);
+	camel_ms_release_compl();
+
+	BTW("running controlled call, allow: goes on");
+	fake_time_passes(4, 0);
+	camel_accept();
+	camel_setup();
+	camel_allowed(&mncc);
+	camel_answered(&mncc);
+	msc_camel_set_fallback(true);
+	close(camel_fd);
+	camel_fd = -1;
+	camel_pump();
+	EXPECT_CONN_COUNT(1);
+	dtap_expect_tx("832d");
+	mncc_sends_to_cc(MNCC_REL_REQ, &mncc);
+	cc_to_mncc_expect_tx("", MNCC_REL_CNF);
+	camel_ms_release_compl();
+	camel_down();
+	comment_end();
+}
+
+static void test_camel_not_asked(void)
+{
+	static const char *const setup[] = { SETUP_112, SETUP_EMERG, SETUP_123 };
+	int i;
+	comment_start();
+	camel_up(false);
+	for (i = 0; i < ARRAY_SIZE(setup); i++) {
+		struct gsm_mncc mncc = { .imsi = IMSI };
+		if (i == 2) {
+			btw("switched off");
+			camel_down();
+		}
+		camel_conn();
+		expect_crcx(RTP_TO_CN);
+		expect_crcx(RTP_TO_RAN);
+		ms_sends_msg(setup[i]);
+		camel_proceeds(&mncc);
+		if (i < 2)
+			OSMO_ASSERT(!camel_line());
+		dtap_expect_tx("832d");
+		mncc_sends_to_cc(MNCC_REL_REQ, &mncc);
+		cc_to_mncc_expect_tx("", MNCC_REL_CNF);
+		camel_ms_release_compl();
+	}
+	comment_end();
+}
+
+/* Against the real gsmSSF: CAMEL_LAB=<port> with "LAB=<port> ssf_link_test"
+ * (IWF) running, which has 3 s of credit. */
+static void test_camel_lab(void)
+{
+	const char *port = getenv("CAMEL_LAB");
+	struct gsm_mncc mncc = { .imsi = IMSI };
+	int i;
+
+	if (!port)
+		return;
+	msc_camel_add_prefix("90170");
+	OSMO_ASSERT(msc_camel_set_remote(net, "127.0.0.1", atoi(port)) >= 0);
+	camel_pump();
+	camel_conn();
+	expect_crcx(RTP_TO_CN);
+	expect_crcx(RTP_TO_RAN);
+	ms_sends_msg(SETUP_123);
+	OSMO_ASSERT(!crcx_scheduled(RTP_TO_CN));
+	for (i = 0; i < 50 && !crcx_scheduled(RTP_TO_CN); i++)
+		camel_pump();
+	camel_proceeds(&mncc);
+	dtap_expect_tx("8301");
+	mncc_sends_to_cc(MNCC_ALERT_REQ, &mncc);
+	dtap_expect_tx("8307");
+	mncc_sends_to_cc(MNCC_SETUP_RSP, &mncc);
+	cc_to_mncc_expect_tx("", MNCC_SETUP_COMPL_IND);
+	ms_sends_msg("03cf");
+	cc_to_mncc_expect_tx("", MNCC_REL_IND);
+	dtap_expect_tx("832d0802e190");
+	for (i = 0; i < 300 && !cc_to_mncc_tx_confirmed; i++)
+		camel_pump();
+	fprintf(stderr, "LAB: released after about %d ms\n", i * 20);
+	OSMO_ASSERT(cc_to_mncc_tx_confirmed && dtap_tx_confirmed && i > 100);
+	camel_ms_release_compl();
+	msc_camel_set_remote(net, NULL, 0);
+}
+
 msc_vlr_test_func_t msc_vlr_tests[] = {
 	test_call_mo,
 	test_call_mt,
@@ -1705,5 +2194,15 @@ msc_vlr_test_func_t msc_vlr_tests[] = {
 	test_call_mo_to_unknown,
 	test_call_mo_to_unknown_timeout,
 	test_codecs,
+	test_camel_allowed_caller_hangs_up,
+	test_camel_released_at_end_of_credit,
+	test_camel_refused,
+	test_camel_called_side_busy,
+	test_camel_caller_gives_up_while_held,
+	test_camel_redirected,
+	test_camel_no_reply,
+	test_camel_link_lost,
+	test_camel_not_asked,
+	test_camel_lab,
 	NULL
 };

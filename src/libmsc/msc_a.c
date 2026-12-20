@@ -2400,6 +2400,11 @@ int msc_a_try_call_assignment(struct gsm_trans *cc_trans)
 	struct msc_a *msc_a = cc_trans->msc_a;
 	OSMO_ASSERT(cc_trans->type == TRANS_CC);
 
+	if (msc_camel_is_held(cc_trans->camel.state)) {
+		LOG_MSC_A(msc_a, LOGL_DEBUG, "Call waits for its CAMEL decision, not assigning yet\n");
+		return 0;
+	}
+
 	if (msc_a->cc.active_trans == cc_trans) {
 		LOG_MSC_A(msc_a, LOGL_DEBUG, "Assignment for this trans already started earlier\n");
 		return 0;
